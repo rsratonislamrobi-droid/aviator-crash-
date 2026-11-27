@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "963988387513",
+    "project_id": "rm-robi-d2a3b",
+    "storage_bucket": "rm-robi-d2a3b.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:963988387513:android:cd31c247817614ef938d68",
+        "android_client_info": {
+          "package_name": "com.aistudio.aviatorcrash.rm9x4k"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCAY4I6ks86upBDWOOQmQ9Bq7nVtXca5ec"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

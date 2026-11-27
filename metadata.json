@@ -1,0 +1,6 @@
+{
+  "name": "Aviator Crash",
+  "description": "Virtual-currency Aviator-style crash multiplier game with dual bet slots, auto bet/cashout, virtual wallet requests, user accounts, and an admin management panel.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
