@@ -1,6 +1,9 @@
 (() => {
   "use strict";
 
+  const FIRESTORE_PROJECT_ID = "rm-robi-d2a3b";
+  const FIRESTORE_BASE = `https://firestore.googleapis.com/v1/projects/${FIRESTORE_PROJECT_ID}/databases/(default)/documents`;
+
   const STORAGE_KEYS = {
     USERS: "aviator_web_users_v1",
     BETS: "aviator_web_bets_v1",
@@ -18,11 +21,51 @@
     maxMultiplier: 100.0,
     demoStartingBalance: 10000,
     maintenanceMode: false,
-    adminPinHash: "", // Set on first admin login in this browser
+    adminPinHash: "",
     bkashNumber: "01700000000",
     nagadNumber: "01800000000",
+    hourly100xCount: 0,
     updatedAt: Date.now(),
   };
+
+  const DOUBLE_FIELDS = new Set([
+    "houseEdgePercent",
+    "maxMultiplier",
+    "targetCrashMultiplier",
+    "actualCrashMultiplier",
+    "autoCashoutTarget",
+    "cashoutMultiplier",
+    "crashMultiplier",
+    "cashedOutAt",
+  ]);
+
+  const INTEGER_FIELDS = new Set([
+    "minBet",
+    "maxBet",
+    "demoStartingBalance",
+    "hourly100xCount",
+    "updatedAt",
+    "createdAt",
+    "lastActiveAt",
+    "roundNumber",
+    "phaseStartedAtMs",
+    "slotIndex",
+    "betAmount",
+    "payoutAmount",
+    "netProfit",
+    "virtualBalance",
+    "totalBetsCount",
+    "totalWinsCount",
+    "totalWagered",
+    "totalWon",
+    "totalPlayers",
+    "totalBetVolume",
+    "totalPayoutVolume",
+    "amount",
+    "id",
+  ]);
+
+  const broadcast = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("aviator_live_sync_v1") : null;
 
   // --- Pure-JS SHA-256 fallback so hashing works even on file:// origins ---
   function sha256HexSync(ascii) {
@@ -162,6 +205,152 @@
     return `${prefix}_${Date.now()}_${rand}`;
   }
 
+  function secureUnitRandom() {
+    if (window.crypto && window.crypto.getRandomValues) {
+      const arr = new Uint32Array(1);
+      window.crypto.getRandomValues(arr);
+      return arr[0] / 4294967296;
+    }
+    return Math.random();
+  }
+
+  // --- Firestore REST Helpers (Syncs live_arena, live_bets, rounds, users, transactions, settings with Android) ---
+  function encodeFsValue(key, val) {
+    if (val === null || val === undefined) return { nullValue: null };
+    if (typeof val === "boolean") return { booleanValue: val };
+    if (typeof val === "number") {
+      if (DOUBLE_FIELDS.has(key)) return { doubleValue: Number(val) };
+      if (INTEGER_FIELDS.has(key)) return { integerValue: String(Math.round(val)) };
+      return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+    }
+    return { stringValue: String(val) };
+  }
+
+  function encodeFsFields(obj) {
+    const fields = {};
+    Object.keys(obj).forEach((key) => {
+      if (key.startsWith("_")) return;
+      if (obj[key] !== undefined) {
+        fields[key] = encodeFsValue(key, obj[key]);
+      }
+    });
+    return fields;
+  }
+
+  function decodeFsValue(valObj) {
+    if (!valObj || typeof valObj !== "object") return null;
+    if ("stringValue" in valObj) return valObj.stringValue;
+    if ("integerValue" in valObj) return Number(valObj.integerValue);
+    if ("doubleValue" in valObj) return Number(valObj.doubleValue);
+    if ("booleanValue" in valObj) return Boolean(valObj.booleanValue);
+    if ("nullValue" in valObj) return null;
+    return null;
+  }
+
+  function decodeFsDoc(doc) {
+    if (!doc || !doc.fields) return null;
+    const out = {};
+    Object.keys(doc.fields).forEach((k) => {
+      out[k] = decodeFsValue(doc.fields[k]);
+    });
+    out._updateTime = doc.updateTime || "";
+    out._docId = doc.name ? doc.name.split("/").pop() : "";
+    return out;
+  }
+
+  let cloudReachable = true;
+  let cloudPermissionWarned = false;
+
+  async function fsGetDoc(path) {
+    const resp = await fetch(`${FIRESTORE_BASE}/${path}`);
+    if (resp.status === 404) return null;
+    if (resp.status === 403) {
+      cloudPermissionWarned = true;
+      throw new Error("PERMISSION_DENIED");
+    }
+    if (!resp.ok) throw new Error(`HTTP_${resp.status}`);
+    const data = await resp.json();
+    cloudReachable = true;
+    return decodeFsDoc(data);
+  }
+
+  async function fsSetDoc(path, obj, options = {}) {
+    const params = [];
+    if (options.mergeFields) {
+      options.mergeFields.forEach((f) => params.push(`updateMask.fieldPaths=${encodeURIComponent(f)}`));
+    }
+    if (options.exists === false) {
+      params.push("currentDocument.exists=false");
+    } else if (options.updateTime) {
+      params.push(`currentDocument.updateTime=${encodeURIComponent(options.updateTime)}`);
+    }
+    const qs = params.length ? `?${params.join("&")}` : "";
+    const resp = await fetch(`${FIRESTORE_BASE}/${path}${qs}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fields: encodeFsFields(obj) }),
+    });
+    if (resp.status === 403) {
+      cloudPermissionWarned = true;
+      throw new Error("PERMISSION_DENIED");
+    }
+    if (resp.status === 409 || resp.status === 412 || resp.status === 400) {
+      return { conflict: true };
+    }
+    if (!resp.ok) throw new Error(`HTTP_${resp.status}`);
+    const data = await resp.json();
+    cloudReachable = true;
+    return { doc: decodeFsDoc(data) };
+  }
+
+  async function fsDeleteDoc(path) {
+    const resp = await fetch(`${FIRESTORE_BASE}/${path}`, { method: "DELETE" });
+    if (!resp.ok && resp.status !== 404) {
+      throw new Error(`HTTP_${resp.status}`);
+    }
+  }
+
+  async function fsListCollection(colPath, pageSize = 200) {
+    const resp = await fetch(`${FIRESTORE_BASE}/${colPath}?pageSize=${pageSize}`);
+    if (resp.status === 403) {
+      cloudPermissionWarned = true;
+      throw new Error("PERMISSION_DENIED");
+    }
+    if (!resp.ok) throw new Error(`HTTP_${resp.status}`);
+    const data = await resp.json();
+    cloudReachable = true;
+    return (data.documents || []).map(decodeFsDoc).filter(Boolean);
+  }
+
+  async function fsRunEqualityQuery(collectionId, fieldPath, value, valueType = "stringValue") {
+    const body = {
+      structuredQuery: {
+        from: [{ collectionId }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath },
+            op: "EQUAL",
+            value: { [valueType]: valueType === "integerValue" ? String(value) : value },
+          },
+        },
+        limit: 100,
+      },
+    };
+    const resp = await fetch(`${FIRESTORE_BASE}:runQuery`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (resp.status === 403) {
+      cloudPermissionWarned = true;
+      throw new Error("PERMISSION_DENIED");
+    }
+    if (!resp.ok) throw new Error(`HTTP_${resp.status}`);
+    const rows = await resp.json();
+    cloudReachable = true;
+    return rows.filter((r) => r.document).map((r) => decodeFsDoc(r.document)).filter(Boolean);
+  }
+
   // --- Storage Layer ---
   function readJson(key, fallback) {
     try {
@@ -192,6 +381,14 @@
 
   function saveUsers(users) {
     writeJson(STORAGE_KEYS.USERS, users);
+  }
+
+  function upsertUserCache(user) {
+    const users = getUsers();
+    const idx = users.findIndex((u) => u.userId === user.userId);
+    if (idx === -1) users.push(user);
+    else users[idx] = user;
+    saveUsers(users);
   }
 
   function getBets() {
@@ -247,6 +444,25 @@
   let adminTab = "dashboard";
   let adminBetFilter = "ALL";
   let flightLoopHandle = null;
+  let cloudPollHandle = null;
+
+  const WAITING_DURATION_SEC = 4.8;
+  const CRASHED_DURATION_SEC = 3.0;
+  const FALLBACK_EPOCH_MS = 1735689600000;
+  const FALLBACK_CYCLE_MS = 22000;
+  const FALLBACK_MAX_FLIGHT_SEC = 14.2;
+
+  let remoteArena = null;
+  let remoteLiveBets = [];
+  let lastPhaseKey = null;
+  let localPhaseStartPerf = performance.now();
+  let resetHandledRound = -1;
+  let takeoffHandledRound = -1;
+  let crashSettledRound = -1;
+  let lastTransitionKey = null;
+  let lastTransitionAt = 0;
+  let cloudPollInFlight = false;
+  let lastMetaPollAt = 0;
 
   const arena = {
     phase: "WAITING",
@@ -271,6 +487,7 @@
         status: "IDLE",
         cashedOutMultiplier: 0,
         payoutAmount: 0,
+        queuedForRoundNumber: 0,
       },
       2: {
         slotIndex: 2,
@@ -281,6 +498,7 @@
         status: "IDLE",
         cashedOutMultiplier: 0,
         payoutAmount: 0,
+        queuedForRoundNumber: 0,
       },
     },
   };
@@ -302,6 +520,126 @@
     return users[idx];
   }
 
+  async function syncUserToCloud(user, mergeFields = null) {
+    try {
+      await fsSetDoc(`users/${user.userId}`, user, mergeFields ? { mergeFields } : {});
+    } catch (_) {
+      // Offline / rules fallback already persisted in localStorage
+    }
+  }
+
+  // --- Shared Cloud Polling & Sync ---
+  async function syncSettingsFromCloud() {
+    try {
+      const remote = await fsGetDoc("game_settings/config");
+      if (remote) {
+        saveSettings(remote);
+      }
+    } catch (_) {}
+  }
+
+  async function syncGlobalRoundsFromCloud() {
+    try {
+      const rounds = await fsListCollection("rounds", 120);
+      rounds.sort((a, b) => (b.roundNumber || 0) - (a.roundNumber || 0));
+      saveRounds(rounds);
+      arena.recentRounds = rounds.slice(0, 24).map((r) => ({
+        roundNumber: r.roundNumber,
+        crashMultiplier: r.crashMultiplier,
+        seedHash: r.serverSeedHash || "",
+      }));
+      if (currentRoute === "game") {
+        renderRoundHistoryStrip();
+      }
+    } catch (_) {}
+  }
+
+  async function pollCloudLiveState() {
+    if (cloudPollInFlight) return;
+    cloudPollInFlight = true;
+    try {
+      const doc = await fsGetDoc("live_arena/current");
+      if (doc && doc.roundNumber > 0) {
+        remoteArena = doc;
+      } else if (!doc && cloudReachable) {
+        await ensureCloudArenaInitialized();
+      }
+
+      const activeRound = remoteArena ? remoteArena.roundNumber : arena.roundNumber;
+      if (activeRound > 0) {
+        try {
+          const bets = await fsRunEqualityQuery("live_bets", "roundNumber", activeRound, "integerValue");
+          remoteLiveBets = bets;
+          rebuildLivePlayers();
+        } catch (_) {}
+      }
+
+      const now = Date.now();
+      if (now - lastMetaPollAt >= 2000) {
+        lastMetaPollAt = now;
+        await syncGlobalRoundsFromCloud();
+        await syncSettingsFromCloud();
+        const user = getCurrentUser();
+        if (user) {
+          try {
+            const remoteUser = await fsGetDoc(`users/${user.userId}`);
+            if (remoteUser) {
+              upsertUserCache(remoteUser);
+              if (remoteUser.accountStatus === "SUSPENDED") {
+                renderAppRoot();
+              } else if (currentRoute === "game") {
+                renderGameHeaderAndSlots();
+              } else if (currentRoute === "wallet") {
+                renderWalletScreen();
+              }
+            }
+            const remoteTxs = await fsRunEqualityQuery("wallet_transactions", "userId", user.userId);
+            if (remoteTxs) {
+              const others = getTransactions().filter((t) => t.userId !== user.userId);
+              const merged = [...remoteTxs, ...others].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+              saveTransactions(merged);
+              if (currentRoute === "wallet") renderWalletScreen();
+            }
+          } catch (_) {}
+        }
+      }
+    } catch (err) {
+      if (err && err.message === "PERMISSION_DENIED") {
+        cloudReachable = false;
+      }
+    } finally {
+      cloudPollInFlight = false;
+    }
+  }
+
+  function startCloudPolling() {
+    if (cloudPollHandle) return;
+    pollCloudLiveState();
+    cloudPollHandle = setInterval(() => {
+      if (getSession().type === "player") {
+        pollCloudLiveState();
+      }
+    }, 550);
+  }
+
+  function stopCloudPolling() {
+    if (cloudPollHandle) {
+      clearInterval(cloudPollHandle);
+      cloudPollHandle = null;
+    }
+  }
+
+  if (broadcast) {
+    broadcast.onmessage = (ev) => {
+      if (!ev || !ev.data) return;
+      if (ev.data.type === "ARENA_UPDATE" && ev.data.arena) {
+        remoteArena = ev.data.arena;
+      } else if (ev.data.type === "BETS_REFRESH") {
+        pollCloudLiveState();
+      }
+    };
+  }
+
   // --- Navigation & View Switching ---
   function renderAppRoot() {
     const authView = document.getElementById("auth-view");
@@ -317,8 +655,9 @@
     const session = getSession();
     if (session.type === "admin") {
       stopFlightLoop();
+      stopCloudPolling();
       adminView.classList.remove("hidden");
-      renderAdminPanel();
+      syncAndRenderAdminPanel();
       return;
     }
 
@@ -327,23 +666,27 @@
       if (!user) {
         setSession({ type: "logged_out" });
         stopFlightLoop();
+        stopCloudPolling();
         authView.classList.remove("hidden");
         updateAuthHint();
         return;
       }
       if (user.accountStatus === "SUSPENDED") {
         stopFlightLoop();
+        stopCloudPolling();
         suspendedView.classList.remove("hidden");
         return;
       }
       playerShell.classList.remove("hidden");
-      syncRecentRoundsFromStorage(user.userId);
+      syncRecentRoundsFromStorage();
       switchPlayerRoute(currentRoute);
+      startCloudPolling();
       startFlightLoop();
       return;
     }
 
     stopFlightLoop();
+    stopCloudPolling();
     authView.classList.remove("hidden");
     updateAuthHint();
   }
@@ -368,7 +711,8 @@
   }
 
   // --- Auth Flow ---
-  function updateAuthHint() {
+  async function updateAuthHint() {
+    await syncSettingsFromCloud();
     const settings = getSettings();
     const hint = document.getElementById("auth-hint");
     if (!isRegisterMode && !settings.adminPinHash) {
@@ -400,6 +744,8 @@
     const rawName = document.getElementById("auth-name").value.trim();
     const rawPassword = document.getElementById("auth-password").value;
 
+    await syncSettingsFromCloud();
+
     // Admin login / first-run claim
     if (!isRegisterMode && rawPhone.toLowerCase() === "admin") {
       const settings = getSettings();
@@ -411,10 +757,13 @@
           return;
         }
         const newHash = await sha256Hex(trimmedPass);
-        saveSettings({ adminPinHash: newHash });
+        const updated = saveSettings({ adminPinHash: newHash });
+        try {
+          await fsSetDoc("game_settings/config", updated);
+        } catch (_) {}
         setSession({ type: "admin" });
         document.getElementById("auth-form").reset();
-        showToast("Admin password claimed for this browser.", "success");
+        showToast("Admin password configured.", "success");
         renderAppRoot();
         return;
       }
@@ -449,8 +798,25 @@
     }
 
     const pinHash = await sha256Hex(rawPassword);
+
+    // Check Firestore first so phone accounts sync seamlessly between Android & Web
+    let remoteUser = null;
+    try {
+      const found = await fsRunEqualityQuery("users", "phoneNumber", phone);
+      if (found.length > 0) {
+        remoteUser = found[0];
+        upsertUserCache(remoteUser);
+      }
+    } catch (err) {
+      if (err && err.message === "PERMISSION_DENIED") {
+        errorBox.textContent = "Firestore permission denied on rm-robi-d2a3b. Publish allow rules in Firebase Console.";
+        errorBox.classList.remove("hidden");
+        return;
+      }
+    }
+
     const users = getUsers();
-    const existing = users.find((u) => u.phoneNumber === phone);
+    const existing = remoteUser || users.find((u) => u.phoneNumber === phone);
 
     if (isRegisterMode) {
       if (existing) {
@@ -481,8 +847,8 @@
         createdAt: now,
         updatedAt: now,
       };
-      users.push(newUser);
-      saveUsers(users);
+      upsertUserCache(newUser);
+      await syncUserToCloud(newUser);
       setSession({ type: "player", userId: newUser.userId });
       document.getElementById("auth-form").reset();
       currentRoute = "game";
@@ -505,7 +871,8 @@
       }
       existing.lastActiveAt = Date.now();
       existing.updatedAt = Date.now();
-      saveUsers(users);
+      upsertUserCache(existing);
+      syncUserToCloud(existing, ["lastActiveAt", "updatedAt"]);
       setSession({ type: "player", userId: existing.userId });
       document.getElementById("auth-form").reset();
       currentRoute = "game";
@@ -513,70 +880,199 @@
     }
   }
 
-  // --- Game Engine (95% Win Payout / 5% Admin Profit) ---
-  function syncRecentRoundsFromStorage(userId) {
+  // --- Shared Live Game Engine ---
+  function syncRecentRoundsFromStorage() {
     if (arena.recentRounds.length > 0) return;
-    const rounds = getRounds().filter((r) => r.createdByUserId === userId);
+    const rounds = getRounds();
     if (rounds.length > 0) {
-      const maxRound = rounds.reduce((acc, r) => Math.max(acc, r.roundNumber), 0);
-      arena.roundNumber = Math.max(arena.roundNumber, maxRound + 1);
+      rounds.sort((a, b) => (b.roundNumber || 0) - (a.roundNumber || 0));
       arena.recentRounds = rounds.slice(0, 24).map((r) => ({
         roundNumber: r.roundNumber,
         crashMultiplier: r.crashMultiplier,
-        seedHash: r.serverSeedHash,
+        seedHash: r.serverSeedHash || "",
       }));
     }
   }
 
-  function generateSimulatedCoPlayers() {
-    const names = [
-      "SkyKing", "Nadia_BD", "TurboAce", "RatonX", "Vortex99",
-      "FalconPro", "MinaFly", "ApexJet", "Sadia77", "RedBaron",
-      "ZahinVIP", "AeroPulse",
-    ];
-    const amounts = [100, 200, 500, 1000, 2000, 5000, 10000];
-    const shuffled = [...names].sort(() => Math.random() - 0.5);
-    const count = 8 + Math.floor(Math.random() * 4);
-    return shuffled.slice(0, count).map((name, index) => {
-      const amt = amounts[Math.floor(Math.random() * amounts.length)];
-      const target = Math.round((1.2 + Math.random() * 4.5) * 100) / 100;
-      return {
-        id: `sim_${index}_${name}`,
-        playerName: name,
-        betAmount: amt,
-        targetCashout: target,
-        cashedOutAt: null,
-        payoutAmount: 0,
-        isCurrentUser: false,
-      };
-    });
-  }
-
-  function generateCrashOutcome(roundNumber, settings) {
-    const users = getUsers();
-    const totalWagered = users.reduce((s, u) => s + (u.totalWagered || 0), 0);
-    const totalWon = users.reduce((s, u) => s + (u.totalWon || 0), 0);
+  function generateSharedCrashOutcome(roundNumber, settings) {
     const configuredEdge = Math.max(1.0, Math.min(50.0, Number(settings.houseEdgePercent) || 5.0));
     const maxMult = Math.max(5.0, Math.min(10000.0, Number(settings.maxMultiplier) || 100.0));
-    const targetPayoutRatio = (100.0 - configuredEdge) / 100.0;
-
-    let effectiveEdge = configuredEdge;
-    if (totalWagered >= 500) {
-      const actualRatio = totalWon / totalWagered;
-      const drift = actualRatio - targetPayoutRatio;
-      effectiveEdge = Math.max(
-        Math.max(1.0, configuredEdge * 0.65),
-        Math.min(Math.min(48.0, configuredEdge * 1.65), configuredEdge + drift * 35.0)
-      );
-    }
-
-    const edgeFraction = effectiveEdge / 100.0;
-    const u = Math.max(0.0001, Math.min(0.9999, Math.random()));
+    const edgeFraction = configuredEdge / 100.0;
+    const u = Math.max(0.0001, Math.min(0.9999, secureUnitRandom()));
     const edgeFactor = Math.max(0.5, Math.min(0.99, 1.0 - edgeFraction));
     const raw = u < edgeFraction ? 1.0 : Math.max(1.01, Math.min(maxMult, edgeFactor / (1.0 - u)));
     const crashPoint = Math.max(1.0, Math.min(maxMult, Math.round(raw * 100) / 100));
-    const seedHash = sha256HexSync(`${roundNumber}:${Date.now()}:${Math.random()}`).slice(0, 16);
+    const seedHash = sha256HexSync(`LIVE_ROUND:${roundNumber}:${Date.now()}:${secureUnitRandom()}`).slice(0, 16);
     return { crashPoint, seedHash };
+  }
+
+  function deterministicFallbackOutcome(roundNumber, settings) {
+    const hashHex = sha256HexSync(`GLOBAL_AVIATOR_ROUND_SEED:${roundNumber}`);
+    const shortHash = hashHex.slice(0, 16);
+    const rawBits = parseInt(hashHex.slice(0, 8), 16) || 500000;
+    const u = ((Math.abs(rawBits) % 9998) + 1) / 10000.0;
+    const edgeFraction = Math.max(1.0, Math.min(50.0, Number(settings.houseEdgePercent) || 5.0)) / 100.0;
+    const maxMult = Math.max(5.0, Math.min(10000.0, Number(settings.maxMultiplier) || 100.0));
+    const edgeFactor = Math.max(0.5, Math.min(0.99, 1.0 - edgeFraction));
+    const raw = u < edgeFraction ? 1.0 : Math.max(1.01, Math.min(maxMult, edgeFactor / (1.0 - u)));
+    const crashPoint = Math.max(1.0, Math.min(maxMult, Math.round(raw * 100) / 100));
+    return { crashPoint, seedHash: shortHash };
+  }
+
+  async function ensureCloudArenaInitialized() {
+    const settings = getSettings();
+    let latestRoundNum = 0;
+    try {
+      const rounds = await fsListCollection("rounds", 120);
+      latestRoundNum = rounds.reduce((m, r) => Math.max(m, r.roundNumber || 0), 0);
+    } catch (_) {}
+    const initialRound = Math.max(1, latestRoundNum + 1);
+    const { crashPoint, seedHash } = generateSharedCrashOutcome(initialRound, settings);
+    const now = Date.now();
+    const initObj = {
+      roundNumber: initialRound,
+      phase: "WAITING",
+      phaseStartedAtMs: now,
+      targetCrashMultiplier: crashPoint,
+      actualCrashMultiplier: 0.0,
+      serverSeedHash: seedHash,
+      updatedAt: now,
+    };
+    const res = await fsSetDoc("live_arena/current", initObj, { exists: false });
+    if (res && res.doc) {
+      remoteArena = res.doc;
+      if (broadcast) broadcast.postMessage({ type: "ARENA_UPDATE", arena: remoteArena });
+    }
+  }
+
+  async function advanceCloudArenaToFlying(expectedDoc) {
+    if (!expectedDoc || expectedDoc.phase !== "WAITING") return;
+    const now = Date.now();
+    const patch = {
+      ...expectedDoc,
+      phase: "FLYING",
+      phaseStartedAtMs: now,
+      updatedAt: now,
+    };
+    try {
+      const res = await fsSetDoc("live_arena/current", patch, { updateTime: expectedDoc._updateTime });
+      if (res && res.doc) {
+        remoteArena = res.doc;
+        if (broadcast) broadcast.postMessage({ type: "ARENA_UPDATE", arena: remoteArena });
+      }
+    } catch (_) {}
+  }
+
+  async function advanceCloudArenaToCrashed(expectedDoc, crashMult, userId, players) {
+    if (!expectedDoc || expectedDoc.phase !== "FLYING") return;
+    const now = Date.now();
+    const patch = {
+      ...expectedDoc,
+      phase: "CRASHED",
+      phaseStartedAtMs: now,
+      actualCrashMultiplier: crashMult,
+      updatedAt: now,
+    };
+    try {
+      const res = await fsSetDoc("live_arena/current", patch, { updateTime: expectedDoc._updateTime });
+      if (res && res.doc) {
+        remoteArena = res.doc;
+        if (broadcast) broadcast.postMessage({ type: "ARENA_UPDATE", arena: remoteArena });
+
+        const roundRecord = {
+          id: expectedDoc.roundNumber,
+          createdByUserId: userId,
+          roundNumber: expectedDoc.roundNumber,
+          crashMultiplier: crashMult,
+          serverSeedHash: expectedDoc.serverSeedHash || "",
+          totalPlayers: Math.max(1, players.length),
+          totalBetVolume: players.reduce((s, p) => s + (p.betAmount || 0), 0),
+          totalPayoutVolume: players.reduce((s, p) => s + (p.payoutAmount || 0), 0),
+          createdAt: now,
+        };
+        await fsSetDoc(`rounds/${expectedDoc.roundNumber}`, roundRecord);
+        const rounds = getRounds().filter((r) => r.roundNumber !== roundRecord.roundNumber);
+        rounds.unshift(roundRecord);
+        saveRounds(rounds);
+      }
+    } catch (_) {}
+  }
+
+  async function advanceCloudArenaToNextRound(expectedDoc) {
+    if (!expectedDoc || expectedDoc.phase !== "CRASHED") return;
+    const settings = getSettings();
+    const nextRound = (expectedDoc.roundNumber || 1) + 1;
+    const { crashPoint, seedHash } = generateSharedCrashOutcome(nextRound, settings);
+    const now = Date.now();
+    const patch = {
+      roundNumber: nextRound,
+      phase: "WAITING",
+      phaseStartedAtMs: now,
+      targetCrashMultiplier: crashPoint,
+      actualCrashMultiplier: 0.0,
+      serverSeedHash: seedHash,
+      updatedAt: now,
+    };
+    try {
+      const res = await fsSetDoc("live_arena/current", patch, { updateTime: expectedDoc._updateTime });
+      if (res && res.doc) {
+        remoteArena = res.doc;
+        if (broadcast) broadcast.postMessage({ type: "ARENA_UPDATE", arena: remoteArena });
+      }
+    } catch (_) {}
+  }
+
+  function rebuildLivePlayers() {
+    const user = getCurrentUser();
+    const currentUserId = user ? user.userId : "";
+    const curRound = arena.roundNumber;
+    const mapped = remoteLiveBets
+      .filter((b) => b.roundNumber === curRound)
+      .map((b) => ({
+        id: b.id || b._docId,
+        playerName: b.playerName,
+        betAmount: b.betAmount,
+        targetCashout: b.autoCashoutTarget || 999.0,
+        cashedOutAt: b.cashedOutAt && b.cashedOutAt > 0 ? b.cashedOutAt : null,
+        payoutAmount: b.payoutAmount || 0,
+        isCurrentUser: b.userId === currentUserId,
+      }));
+
+    if (user) {
+      [1, 2].forEach((idx) => {
+        const slot = arena.slots[idx];
+        const forCurrent =
+          (slot.status === "QUEUED_NEXT_ROUND" ||
+            slot.status === "ACTIVE_IN_FLIGHT" ||
+            slot.status === "CASHED_OUT") &&
+          (slot.queuedForRoundNumber === curRound ||
+            (slot.queuedForRoundNumber === 0 && slot.status === "ACTIVE_IN_FLIGHT"));
+        if (forCurrent) {
+          const docId = `${curRound}_${user.userId}_${idx}`;
+          if (!mapped.some((m) => m.id === docId)) {
+            mapped.push({
+              id: docId,
+              playerName: `${user.displayName} (S${idx})`,
+              betAmount: slot.betAmount,
+              targetCashout: slot.autoCashoutEnabled ? slot.autoCashoutTarget : 999.0,
+              cashedOutAt: slot.status === "CASHED_OUT" ? slot.cashedOutMultiplier : null,
+              payoutAmount: slot.status === "CASHED_OUT" ? slot.payoutAmount : 0,
+              isCurrentUser: true,
+            });
+          }
+        }
+      });
+    }
+
+    mapped.sort((a, b) => {
+      if (a.isCurrentUser !== b.isCurrentUser) return a.isCurrentUser ? -1 : 1;
+      return b.betAmount - a.betAmount;
+    });
+
+    arena.livePlayers = mapped;
+    if (currentRoute === "game") {
+      renderLivePlayers();
+    }
   }
 
   function showFlightNotification(title, subtitle, isWin) {
@@ -609,11 +1105,15 @@
       return;
     }
     if (user.virtualBalance < slot.betAmount) {
-      showToast("Insufficient virtual balance. Request a refill in Wallet.", "error");
+      showToast("Insufficient balance. Please deposit in Wallet.", "error");
       return;
     }
 
-    updateCurrentUser((u) => ({
+    const targetRound = arena.phase === "WAITING" ? arena.roundNumber : arena.roundNumber + 1;
+    const betId = `${targetRound}_${user.userId}_${slotIndex}`;
+    const autoTarget = slot.autoCashoutEnabled ? slot.autoCashoutTarget : 999.0;
+
+    const updatedUser = updateCurrentUser((u) => ({
       ...u,
       virtualBalance: u.virtualBalance - slot.betAmount,
       totalBetsCount: u.totalBetsCount + 1,
@@ -625,40 +1125,60 @@
     slot.status = "QUEUED_NEXT_ROUND";
     slot.cashedOutMultiplier = 0;
     slot.payoutAmount = 0;
+    slot.queuedForRoundNumber = targetRound;
 
-    arena.livePlayers = [
-      {
-        id: `you_${slotIndex}`,
+    if (updatedUser) {
+      syncUserToCloud(updatedUser, ["virtualBalance", "totalBetsCount", "totalWagered", "lastActiveAt", "updatedAt"]);
+      const liveBetDoc = {
+        id: betId,
+        roundNumber: targetRound,
+        userId: user.userId,
         playerName: `${user.displayName} (S${slotIndex})`,
+        slotIndex,
         betAmount: slot.betAmount,
-        targetCashout: slot.autoCashoutEnabled ? slot.autoCashoutTarget : 999.0,
+        autoCashoutTarget: autoTarget,
         cashedOutAt: null,
         payoutAmount: 0,
-        isCurrentUser: true,
-      },
-      ...arena.livePlayers.filter((p) => p.id !== `you_${slotIndex}`),
-    ];
+        createdAt: Date.now(),
+      };
+      fsSetDoc(`live_bets/${betId}`, liveBetDoc).then(() => {
+        if (broadcast) broadcast.postMessage({ type: "BETS_REFRESH" });
+      }).catch(() => {});
+    }
 
+    rebuildLivePlayers();
     renderGameHeaderAndSlots();
-    renderLivePlayers();
   }
 
   function cancelQueuedBet(slotIndex) {
     const slot = arena.slots[slotIndex];
-    if (slot.status !== "QUEUED_NEXT_ROUND") return;
-    updateCurrentUser((u) => ({
+    const user = getCurrentUser();
+    if (slot.status !== "QUEUED_NEXT_ROUND" || !user) return;
+    const queuedRound = slot.queuedForRoundNumber > 0 ? slot.queuedForRoundNumber : arena.roundNumber;
+    const betId = `${queuedRound}_${user.userId}_${slotIndex}`;
+
+    const updatedUser = updateCurrentUser((u) => ({
       ...u,
       virtualBalance: u.virtualBalance + slot.betAmount,
       totalBetsCount: Math.max(0, u.totalBetsCount - 1),
       totalWagered: Math.max(0, u.totalWagered - slot.betAmount),
       updatedAt: Date.now(),
     }));
+
     slot.status = "IDLE";
     slot.cashedOutMultiplier = 0;
     slot.payoutAmount = 0;
-    arena.livePlayers = arena.livePlayers.filter((p) => p.id !== `you_${slotIndex}`);
+    slot.queuedForRoundNumber = 0;
+
+    if (updatedUser) {
+      syncUserToCloud(updatedUser, ["virtualBalance", "totalBetsCount", "totalWagered", "updatedAt"]);
+      fsDeleteDoc(`live_bets/${betId}`).then(() => {
+        if (broadcast) broadcast.postMessage({ type: "BETS_REFRESH" });
+      }).catch(() => {});
+    }
+
+    rebuildLivePlayers();
     renderGameHeaderAndSlots();
-    renderLivePlayers();
   }
 
   function cashOutSlot(slotIndex, overrideMult = null) {
@@ -687,25 +1207,26 @@
     }));
     if (!user) return;
 
+    const roundNum = slot.queuedForRoundNumber > 0 ? slot.queuedForRoundNumber : arena.roundNumber;
+    const betId = `${roundNum}_${user.userId}_${slotIndex}`;
+
     slot.status = "CASHED_OUT";
     slot.cashedOutMultiplier = multiplier;
     slot.payoutAmount = payout;
 
     arena.livePlayers = arena.livePlayers.map((entry) =>
-      entry.id === `you_${slotIndex}`
-        ? { ...entry, cashedOutAt: multiplier, payoutAmount: payout }
-        : entry
+      entry.id === betId ? { ...entry, cashedOutAt: multiplier, payoutAmount: payout } : entry
     );
 
     if (arena.currentRoundPoolSize > 0 && alreadyPaid + payout >= arena.currentRoundPayoutCap) {
       arena.poolCapForcedCrash = true;
     }
 
-    const bets = getBets();
-    bets.unshift({
-      id: Date.now() + slotIndex,
+    const now = Date.now();
+    const betRecord = {
+      id: now * 10 + slotIndex,
       userId: user.userId,
-      roundNumber: arena.roundNumber,
+      roundNumber: roundNum,
       slotIndex,
       betAmount: slot.betAmount,
       autoBet: slot.autoMode,
@@ -715,9 +1236,17 @@
       payoutAmount: payout,
       netProfit: profit,
       outcome: "WON",
-      createdAt: Date.now(),
-    });
+      createdAt: now,
+    };
+    const bets = getBets();
+    bets.unshift(betRecord);
     saveBets(bets);
+
+    syncUserToCloud(user, ["virtualBalance", "totalWinsCount", "totalWon", "lastActiveAt", "updatedAt"]);
+    fsSetDoc(`live_bets/${betId}`, { cashedOutAt: multiplier, payoutAmount: payout }, {
+      mergeFields: ["cashedOutAt", "payoutAmount"],
+    }).catch(() => {});
+    fsSetDoc(`bets/${betRecord.id}`, betRecord).catch(() => {});
 
     showFlightNotification(
       `Cashed Out Slot ${slotIndex} @ ${formatMultiplier(multiplier)}`,
@@ -739,139 +1268,265 @@
     }
   }
 
-  function startFlightLoop() {
-    if (flightLoopHandle) return;
-    let phaseStartedAt = performance.now();
-    beginWaitingRound();
-    phaseStartedAt = performance.now();
+  function canAttemptTransition(key) {
+    const now = performance.now();
+    if (lastTransitionKey === key && now - lastTransitionAt < 1500) {
+      return false;
+    }
+    lastTransitionKey = key;
+    lastTransitionAt = now;
+    return true;
+  }
 
-    function beginWaitingRound() {
-      const settings = getSettings();
-      const { crashPoint, seedHash } = generateCrashOutcome(arena.roundNumber, settings);
-      arena.phase = "WAITING";
-      arena.countdownSeconds = 4.8;
-      arena.currentMultiplier = 1.0;
-      arena.crashPoint = crashPoint;
-      arena.flightElapsedSec = 0;
-      arena.currentSeedHash = seedHash;
-      hideFlightNotification();
+  function enterWaitingPhase(roundNum, crashPoint, seedHash) {
+    arena.phase = "WAITING";
+    arena.roundNumber = roundNum;
+    arena.countdownSeconds = WAITING_DURATION_SEC;
+    arena.currentMultiplier = 1.0;
+    arena.crashPoint = crashPoint;
+    arena.flightElapsedSec = 0;
+    arena.currentSeedHash = seedHash || "";
+    hideFlightNotification();
 
-      [1, 2].forEach((idx) => {
-        const s = arena.slots[idx];
-        if (s.status === "CASHED_OUT" || s.status === "LOST") {
-          s.status = "IDLE";
-          s.cashedOutMultiplier = 0;
-          s.payoutAmount = 0;
-        }
-      });
+    [1, 2].forEach((idx) => {
+      const s = arena.slots[idx];
+      if (s.status === "CASHED_OUT" || s.status === "LOST") {
+        s.status = "IDLE";
+        s.cashedOutMultiplier = 0;
+        s.payoutAmount = 0;
+        s.queuedForRoundNumber = 0;
+      }
+    });
 
-      const existingYou = arena.livePlayers.filter((p) => p.isCurrentUser);
-      arena.livePlayers = [...existingYou, ...generateSimulatedCoPlayers()];
+    rebuildLivePlayers();
 
-      [1, 2].forEach((idx) => {
-        if (arena.slots[idx].autoMode && arena.slots[idx].status === "IDLE") {
-          placeBetInSlot(idx);
-        }
-      });
+    [1, 2].forEach((idx) => {
+      if (arena.slots[idx].autoMode && arena.slots[idx].status === "IDLE") {
+        placeBetInSlot(idx);
+      }
+    });
+
+    if (currentRoute === "game") {
       renderGameStageHud();
       renderGameHeaderAndSlots();
       renderRoundHistoryStrip();
       renderLivePlayers();
     }
+  }
 
-    function beginFlyingPhase() {
-      const settings = getSettings();
-      const prePool = arena.livePlayers.reduce((sum, p) => sum + p.betAmount, 0);
-      const retentionRatio = Math.max(1.0, Math.min(50.0, settings.houseEdgePercent)) / 100.0;
-      const minHouseRetention = Math.ceil(prePool * retentionRatio);
-      arena.currentRoundPoolSize = prePool;
-      arena.currentRoundPayoutCap = Math.max(0, prePool - minHouseRetention);
-      arena.poolCapForcedCrash = false;
+  function enterFlyingPhase(roundNum, crashPoint, seedHash) {
+    const settings = getSettings();
+    arena.phase = "FLYING";
+    arena.roundNumber = roundNum;
+    arena.currentMultiplier = 1.0;
+    arena.crashPoint = crashPoint;
+    arena.flightElapsedSec = 0;
+    arena.currentSeedHash = seedHash || "";
+    hideFlightNotification();
 
-      [1, 2].forEach((idx) => {
-        if (arena.slots[idx].status === "QUEUED_NEXT_ROUND") {
-          arena.slots[idx].status = "ACTIVE_IN_FLIGHT";
-        }
-      });
+    [1, 2].forEach((idx) => {
+      const s = arena.slots[idx];
+      if (s.status === "QUEUED_NEXT_ROUND" && (s.queuedForRoundNumber === 0 || s.queuedForRoundNumber <= roundNum)) {
+        s.status = "ACTIVE_IN_FLIGHT";
+        s.queuedForRoundNumber = roundNum;
+      }
+    });
 
-      arena.phase = "FLYING";
-      arena.currentMultiplier = 1.0;
-      arena.flightElapsedSec = 0;
-      hideFlightNotification();
-      phaseStartedAt = performance.now();
+    const prePool = arena.livePlayers.reduce((sum, p) => sum + p.betAmount, 0);
+    const retentionRatio = Math.max(1.0, Math.min(50.0, settings.houseEdgePercent)) / 100.0;
+    const minHouseRetention = Math.ceil(prePool * retentionRatio);
+    arena.currentRoundPoolSize = prePool;
+    arena.currentRoundPayoutCap = Math.max(0, prePool - minHouseRetention);
+    arena.poolCapForcedCrash = false;
+
+    if (currentRoute === "game") {
       renderGameHeaderAndSlots();
     }
+  }
 
-    function endRoundCrash(finalMultiplier) {
-      arena.phase = "CRASHED";
-      arena.currentMultiplier = finalMultiplier;
-      phaseStartedAt = performance.now();
+  function enterCrashedPhase(roundNum, finalMultiplier, seedHash) {
+    arena.phase = "CRASHED";
+    arena.roundNumber = roundNum;
+    arena.currentMultiplier = finalMultiplier;
+    arena.crashPoint = finalMultiplier;
 
-      let lossSum = 0;
-      const user = getCurrentUser();
-      const bets = getBets();
+    let lossSum = 0;
+    const user = getCurrentUser();
+    const bets = getBets();
+    const now = Date.now();
 
-      [1, 2].forEach((idx) => {
-        const s = arena.slots[idx];
-        if (s.status === "ACTIVE_IN_FLIGHT") {
-          s.status = "LOST";
-          lossSum += s.betAmount;
-          if (user) {
-            bets.unshift({
-              id: Date.now() + idx,
-              userId: user.userId,
-              roundNumber: arena.roundNumber,
-              slotIndex: idx,
-              betAmount: s.betAmount,
-              autoBet: s.autoMode,
-              autoCashoutTarget: s.autoCashoutEnabled ? s.autoCashoutTarget : 0,
-              cashoutMultiplier: 0,
-              crashMultiplier: finalMultiplier,
-              payoutAmount: 0,
-              netProfit: -s.betAmount,
-              outcome: "LOST",
-              createdAt: Date.now(),
-            });
-          }
+    [1, 2].forEach((idx) => {
+      const s = arena.slots[idx];
+      if (s.status === "ACTIVE_IN_FLIGHT") {
+        s.status = "LOST";
+        lossSum += s.betAmount;
+        if (user) {
+          const betRec = {
+            id: now * 10 + idx,
+            userId: user.userId,
+            roundNumber: roundNum,
+            slotIndex: idx,
+            betAmount: s.betAmount,
+            autoBet: s.autoMode,
+            autoCashoutTarget: s.autoCashoutEnabled ? s.autoCashoutTarget : 0,
+            cashoutMultiplier: 0,
+            crashMultiplier: finalMultiplier,
+            payoutAmount: 0,
+            netProfit: -s.betAmount,
+            outcome: "LOST",
+            createdAt: now,
+          };
+          bets.unshift(betRec);
+          fsSetDoc(`bets/${betRec.id}`, betRec).catch(() => {});
         }
-      });
-      if (lossSum > 0) {
-        saveBets(bets);
-        showFlightNotification(
-          `Flew Away @ ${formatMultiplier(finalMultiplier)}`,
-          `Lost ${formatCredits(lossSum)} this flight`,
-          false
-        );
       }
+    });
+    if (lossSum > 0) {
+      saveBets(bets);
+      showFlightNotification(
+        `Flew Away @ ${formatMultiplier(finalMultiplier)}`,
+        `Lost ${formatCredits(lossSum)} this flight`,
+        false
+      );
+    }
 
-      if (user) {
-        const rounds = getRounds();
-        rounds.unshift({
-          id: Date.now(),
-          createdByUserId: user.userId,
-          roundNumber: arena.roundNumber,
-          crashMultiplier: finalMultiplier,
-          serverSeedHash: arena.currentSeedHash,
-          totalPlayers: Math.max(1, arena.livePlayers.length),
-          totalBetVolume: arena.livePlayers.reduce((s, p) => s + p.betAmount, 0),
-          totalPayoutVolume: arena.livePlayers.reduce((s, p) => s + p.payoutAmount, 0),
-          createdAt: Date.now(),
-        });
-        saveRounds(rounds);
-      }
-
+    if (!arena.recentRounds.some((r) => r.roundNumber === roundNum)) {
       arena.recentRounds = [
         {
-          roundNumber: arena.roundNumber,
+          roundNumber: roundNum,
           crashMultiplier: finalMultiplier,
-          seedHash: arena.currentSeedHash,
+          seedHash: seedHash || arena.currentSeedHash,
         },
         ...arena.recentRounds,
-      ].slice(0, 30);
+      ].slice(0, 24);
+    }
 
+    if (currentRoute === "game") {
       renderRoundHistoryStrip();
       renderGameHeaderAndSlots();
       renderLivePlayers();
+    }
+  }
+
+  function startFlightLoop() {
+    if (flightLoopHandle) return;
+
+    function checkAutoCashoutsAndPoolCap(displayMult) {
+      [1, 2].forEach((idx) => {
+        const s = arena.slots[idx];
+        if (s.status === "ACTIVE_IN_FLIGHT" && s.autoCashoutEnabled && arena.currentMultiplier >= s.autoCashoutTarget) {
+          cashOutSlot(idx, s.autoCashoutTarget);
+        }
+      });
+
+      if (arena.poolCapForcedCrash) return arena.currentMultiplier;
+
+      if (arena.currentRoundPoolSize > 0) {
+        const paidNow = arena.livePlayers.reduce((s, p) => s + p.payoutAmount, 0);
+        const activeUserStake =
+          (arena.slots[1].status === "ACTIVE_IN_FLIGHT" ? arena.slots[1].betAmount : 0) +
+          (arena.slots[2].status === "ACTIVE_IN_FLIGHT" ? arena.slots[2].betAmount : 0);
+        if (
+          paidNow >= arena.currentRoundPayoutCap ||
+          (activeUserStake > 0 && paidNow + Math.round(activeUserStake * displayMult) > arena.currentRoundPayoutCap)
+        ) {
+          return displayMult;
+        }
+      }
+      return null;
+    }
+
+    function driveRemoteArena(remote, nowPerf) {
+      const phaseKey = `${remote.roundNumber}:${remote.phase}`;
+      if (lastPhaseKey !== phaseKey) {
+        const isFirst = lastPhaseKey === null;
+        lastPhaseKey = phaseKey;
+        const diffMs = Date.now() - (remote.phaseStartedAtMs || Date.now());
+        if (isFirst && diffMs >= 0 && diffMs <= 60000) {
+          localPhaseStartPerf = nowPerf - diffMs;
+        } else {
+          localPhaseStartPerf = nowPerf;
+        }
+      }
+
+      const elapsedSec = Math.max(0, (nowPerf - localPhaseStartPerf) / 1000);
+      const user = getCurrentUser();
+
+      if (remote.phase === "WAITING") {
+        if (resetHandledRound !== remote.roundNumber) {
+          resetHandledRound = remote.roundNumber;
+          enterWaitingPhase(remote.roundNumber, remote.targetCrashMultiplier, remote.serverSeedHash);
+        }
+        arena.countdownSeconds = Math.max(0, WAITING_DURATION_SEC - elapsedSec);
+        if (arena.countdownSeconds <= 0 && canAttemptTransition(`FLY:${remote.roundNumber}`)) {
+          advanceCloudArenaToFlying(remote);
+        }
+      } else if (remote.phase === "FLYING") {
+        if (takeoffHandledRound !== remote.roundNumber) {
+          takeoffHandledRound = remote.roundNumber;
+          enterFlyingPhase(remote.roundNumber, remote.targetCrashMultiplier, remote.serverSeedHash);
+        }
+        arena.flightElapsedSec = elapsedSec;
+        const displayMult = Math.min(
+          remote.targetCrashMultiplier,
+          Math.max(1.0, Math.round(Math.exp(0.088 * elapsedSec) * 100) / 100)
+        );
+        arena.currentMultiplier = displayMult;
+
+        const capCrash = checkAutoCashoutsAndPoolCap(displayMult);
+        let crashAt = null;
+        if (displayMult >= remote.targetCrashMultiplier) {
+          crashAt = remote.targetCrashMultiplier;
+        } else if (capCrash !== null) {
+          crashAt = capCrash;
+        }
+        if (crashAt !== null && canAttemptTransition(`CRASH:${remote.roundNumber}`)) {
+          advanceCloudArenaToCrashed(remote, crashAt, user ? user.userId : "web", arena.livePlayers);
+        }
+      } else {
+        const finalCrash =
+          remote.actualCrashMultiplier >= 1.0 ? remote.actualCrashMultiplier : remote.targetCrashMultiplier;
+        if (crashSettledRound !== remote.roundNumber) {
+          crashSettledRound = remote.roundNumber;
+          enterCrashedPhase(remote.roundNumber, finalCrash, remote.serverSeedHash);
+        }
+        if (elapsedSec >= CRASHED_DURATION_SEC && canAttemptTransition(`NEXT:${remote.roundNumber}`)) {
+          advanceCloudArenaToNextRound(remote);
+        }
+      }
+    }
+
+    function driveFallbackArena() {
+      const settings = getSettings();
+      const elapsedEpochMs = Math.max(0, Date.now() - FALLBACK_EPOCH_MS);
+      const roundNum = Math.floor(elapsedEpochMs / FALLBACK_CYCLE_MS) + 1;
+      const posInCycleSec = (elapsedEpochMs % FALLBACK_CYCLE_MS) / 1000.0;
+      const { crashPoint, seedHash } = deterministicFallbackOutcome(roundNum, settings);
+      const flightSec = crashPoint <= 1.0 ? 0.1 : Math.log(crashPoint) / 0.088;
+      const cappedFlightSec = Math.min(FALLBACK_MAX_FLIGHT_SEC, flightSec);
+
+      if (posInCycleSec < WAITING_DURATION_SEC) {
+        if (resetHandledRound !== roundNum) {
+          resetHandledRound = roundNum;
+          enterWaitingPhase(roundNum, crashPoint, seedHash);
+        }
+        arena.countdownSeconds = Math.max(0, WAITING_DURATION_SEC - posInCycleSec);
+      } else if (posInCycleSec < WAITING_DURATION_SEC + cappedFlightSec) {
+        if (takeoffHandledRound !== roundNum) {
+          takeoffHandledRound = roundNum;
+          enterFlyingPhase(roundNum, crashPoint, seedHash);
+        }
+        const flyElapsed = Math.max(0, posInCycleSec - WAITING_DURATION_SEC);
+        arena.flightElapsedSec = flyElapsed;
+        const displayMult = Math.min(crashPoint, Math.max(1.0, Math.round(Math.exp(0.088 * flyElapsed) * 100) / 100));
+        arena.currentMultiplier = displayMult;
+        checkAutoCashoutsAndPoolCap(displayMult);
+      } else {
+        if (crashSettledRound !== roundNum) {
+          crashSettledRound = roundNum;
+          enterCrashedPhase(roundNum, crashPoint, seedHash);
+        }
+      }
     }
 
     function tick(now) {
@@ -880,82 +1535,10 @@
         return;
       }
 
-      if (arena.phase === "WAITING") {
-        const elapsed = (now - phaseStartedAt) / 1000;
-        arena.countdownSeconds = Math.max(0, 4.8 - elapsed);
-        if (arena.countdownSeconds <= 0) {
-          beginFlyingPhase();
-        }
-      } else if (arena.phase === "FLYING") {
-        const elapsedSec = (now - phaseStartedAt) / 1000;
-        arena.flightElapsedSec = elapsedSec;
-        const displayMult = Math.max(1.0, Math.round(Math.exp(0.088 * elapsedSec) * 100) / 100);
-
-        if (displayMult >= arena.crashPoint) {
-          endRoundCrash(arena.crashPoint);
-        } else if (arena.poolCapForcedCrash) {
-          endRoundCrash(displayMult);
-        } else {
-          let paidSoFar = arena.livePlayers.reduce((s, p) => s + p.payoutAmount, 0);
-          let poolExceeded = false;
-          let playersChanged = false;
-
-          arena.livePlayers = arena.livePlayers.map((p) => {
-            if (!p.isCurrentUser && p.cashedOutAt == null && displayMult >= p.targetCashout) {
-              const payout = Math.round(p.betAmount * p.targetCashout);
-              if (arena.currentRoundPoolSize === 0 || paidSoFar + payout <= arena.currentRoundPayoutCap) {
-                paidSoFar += payout;
-                playersChanged = true;
-                return { ...p, cashedOutAt: p.targetCashout, payoutAmount: payout };
-              }
-              poolExceeded = true;
-            }
-            return p;
-          });
-
-          if (arena.currentRoundPoolSize > 0 && paidSoFar >= arena.currentRoundPayoutCap) {
-            poolExceeded = true;
-          }
-
-          arena.currentMultiplier = displayMult;
-
-          if (poolExceeded) {
-            endRoundCrash(displayMult);
-          } else {
-            [1, 2].forEach((idx) => {
-              const s = arena.slots[idx];
-              if (s.status === "ACTIVE_IN_FLIGHT" && s.autoCashoutEnabled && arena.currentMultiplier >= s.autoCashoutTarget) {
-                cashOutSlot(idx, s.autoCashoutTarget);
-              }
-            });
-
-            if (arena.poolCapForcedCrash) {
-              endRoundCrash(arena.currentMultiplier);
-            } else if (arena.currentRoundPoolSize > 0) {
-              const paidNow = arena.livePlayers.reduce((s, p) => s + p.payoutAmount, 0);
-              const activeUserStake =
-                (arena.slots[1].status === "ACTIVE_IN_FLIGHT" ? arena.slots[1].betAmount : 0) +
-                (arena.slots[2].status === "ACTIVE_IN_FLIGHT" ? arena.slots[2].betAmount : 0);
-              if (
-                paidNow >= arena.currentRoundPayoutCap ||
-                (activeUserStake > 0 && paidNow + Math.round(activeUserStake * displayMult) > arena.currentRoundPayoutCap)
-              ) {
-                endRoundCrash(displayMult);
-              }
-            }
-
-            if (playersChanged && arena.phase === "FLYING") {
-              renderLivePlayers();
-            }
-          }
-        }
-      } else if (arena.phase === "CRASHED") {
-        const elapsed = (now - phaseStartedAt) / 1000;
-        if (elapsed >= 3.0) {
-          arena.roundNumber += 1;
-          beginWaitingRound();
-          phaseStartedAt = performance.now();
-        }
+      if (remoteArena) {
+        driveRemoteArena(remoteArena, now);
+      } else {
+        driveFallbackArena();
       }
 
       if (currentRoute === "game") {
@@ -984,7 +1567,6 @@
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
 
-    // Subtle grid
     ctx.strokeStyle = "rgba(165, 156, 192, 0.08)";
     ctx.lineWidth = 1;
     for (let x = 0; x < w; x += 64) {
@@ -1011,7 +1593,6 @@
     const cpX = startX + (endX - startX) * 0.58;
     const cpY = startY - (startY - endY) * 0.14;
 
-    // Area gradient under curve
     const grad = ctx.createLinearGradient(0, endY, 0, startY);
     if (arena.phase === "CRASHED") {
       grad.addColorStop(0, "rgba(239, 68, 68, 0.32)");
@@ -1028,7 +1609,6 @@
     ctx.fillStyle = grad;
     ctx.fill();
 
-    // Glowing flight trajectory line
     ctx.beginPath();
     ctx.moveTo(startX, startY);
     ctx.quadraticCurveTo(cpX, cpY, endX, endY);
@@ -1036,7 +1616,6 @@
     ctx.lineWidth = 4;
     ctx.stroke();
 
-    // Airplane marker
     if (arena.phase === "FLYING") {
       ctx.save();
       ctx.translate(endX, endY);
@@ -1144,7 +1723,7 @@
   function renderRoundHistoryStrip() {
     const strip = document.getElementById("round-history-strip");
     if (arena.recentRounds.length === 0) {
-      strip.innerHTML = `<span class="subtext">First round in progress...</span>`;
+      strip.innerHTML = `<span class="subtext">Waiting for live round...</span>`;
       return;
     }
     strip.innerHTML = arena.recentRounds
@@ -1164,6 +1743,10 @@
     document.getElementById("live-pool-text").textContent = `Pool ${formatCredits(pool)}`;
 
     const container = document.getElementById("live-players-list");
+    if (arena.livePlayers.length === 0) {
+      container.innerHTML = `<p class="subtext" style="padding: 10px 0;">Waiting for live bets in this round...</p>`;
+      return;
+    }
     container.innerHTML = arena.livePlayers
       .map((entry) => {
         const won = entry.cashedOutAt != null;
@@ -1253,7 +1836,7 @@
       .join("");
   }
 
-  function handleWalletSubmit(e) {
+  async function handleWalletSubmit(e) {
     e.preventDefault();
     const user = getCurrentUser();
     if (!user) return;
@@ -1268,7 +1851,7 @@
       return;
     }
     if (walletTab === "WITHDRAWAL" && amount > user.virtualBalance) {
-      showToast("Withdrawal amount exceeds available virtual balance.", "error");
+      showToast("Withdrawal amount exceeds available balance.", "error");
       return;
     }
     if ((selectedChannel === "bKash" || selectedChannel === "Nagad") && (cleanAcc.length < 6 || cleanAcc.length > 16)) {
@@ -1281,9 +1864,9 @@
     }
 
     const now = Date.now();
-    const txs = getTransactions();
-    txs.unshift({
-      id: now + Math.floor(Math.random() * 1000),
+    const txIdNum = now * 100 + Math.floor(Math.random() * 100);
+    const tx = {
+      id: txIdNum,
       userId: user.userId,
       userName: user.displayName,
       type: walletTab,
@@ -1291,13 +1874,20 @@
       method: selectedChannel,
       accountNumber: cleanAcc || rawAccount,
       transactionId: walletTab === "DEPOSIT" ? trxId : "",
-      referenceNote: note || (walletTab === "DEPOSIT" ? `Demo ${selectedChannel} deposit` : `Demo ${selectedChannel} withdrawal`),
+      referenceNote: note || (walletTab === "DEPOSIT" ? `${selectedChannel} deposit` : `${selectedChannel} withdrawal`),
       status: "PENDING",
       adminNote: null,
       createdAt: now,
       updatedAt: now,
-    });
+    };
+
+    const txs = getTransactions();
+    txs.unshift(tx);
     saveTransactions(txs);
+    try {
+      await fsSetDoc(`wallet_transactions/${tx.id}`, tx);
+    } catch (_) {}
+
     document.getElementById("wallet-trx").value = "";
     document.getElementById("wallet-note").value = "";
     showToast(
@@ -1310,7 +1900,7 @@
   }
 
   // --- Profile & History Screen ---
-  function renderProfileScreen() {
+  async function renderProfileScreen() {
     const user = getCurrentUser();
     if (!user) return;
     document.getElementById("profile-display-name").textContent = user.displayName;
@@ -1327,6 +1917,18 @@
 
     document.getElementById("history-tab-bets").classList.toggle("active", profileHistoryTab === "BETS");
     document.getElementById("history-tab-rounds").classList.toggle("active", profileHistoryTab === "ROUNDS");
+
+    if (profileHistoryTab === "BETS") {
+      try {
+        const remoteBets = await fsRunEqualityQuery("bets", "userId", user.userId);
+        if (remoteBets.length > 0) {
+          const others = getBets().filter((b) => b.userId !== user.userId);
+          saveBets([...remoteBets, ...others].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)));
+        }
+      } catch (_) {}
+    } else {
+      await syncGlobalRoundsFromCloud();
+    }
 
     const list = document.getElementById("profile-history-list");
     if (profileHistoryTab === "BETS") {
@@ -1354,7 +1956,7 @@
         })
         .join("");
     } else {
-      const rounds = getRounds().filter((r) => r.createdByUserId === user.userId);
+      const rounds = getRounds().sort((a, b) => (b.roundNumber || 0) - (a.roundNumber || 0));
       if (rounds.length === 0) {
         list.innerHTML = `<p class="subtext">No rounds completed yet.</p>`;
         return;
@@ -1391,18 +1993,38 @@
       return;
     }
     const newHash = pin ? await sha256Hex(pin) : null;
-    updateCurrentUser((u) => ({
+    const updated = updateCurrentUser((u) => ({
       ...u,
       displayName: name,
       passwordHash: newHash || u.passwordHash,
       updatedAt: Date.now(),
     }));
+    if (updated) {
+      await syncUserToCloud(updated, ["displayName", "passwordHash", "updatedAt"]);
+    }
     document.getElementById("profile-pin-input").value = "";
     showToast("Profile & password settings saved.", "success");
     renderProfileScreen();
   }
 
   // --- Admin Panel ---
+  async function syncAndRenderAdminPanel() {
+    try {
+      const [users, txs, bets, rounds] = await Promise.all([
+        fsListCollection("users", 200),
+        fsListCollection("wallet_transactions", 200),
+        fsListCollection("bets", 200),
+        fsListCollection("rounds", 120),
+      ]);
+      saveUsers(users);
+      saveTransactions(txs.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)));
+      saveBets(bets.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)));
+      saveRounds(rounds.sort((a, b) => (b.roundNumber || 0) - (a.roundNumber || 0)));
+      await syncSettingsFromCloud();
+    } catch (_) {}
+    renderAdminPanel();
+  }
+
   function renderAdminPanel() {
     const users = getUsers();
     const txs = getTransactions();
@@ -1611,7 +2233,7 @@
             <input id="set-max-mult" type="number" step="1" value="${settings.maxMultiplier}" min="5" max="10000" />
           </div>
           <div class="field-group">
-            <label for="set-start-bal">Demo Starting Balance (৳)</label>
+            <label for="set-start-bal">Starting Balance (৳)</label>
             <input id="set-start-bal" type="number" value="${settings.demoStartingBalance}" min="100" max="10000000" />
           </div>
           <div class="field-group">
@@ -1663,7 +2285,7 @@
           nextAdminHash = await sha256Hex(newPass);
         }
 
-        saveSettings({
+        const saved = saveSettings({
           minBet,
           maxBet,
           houseEdgePercent,
@@ -1674,13 +2296,16 @@
           maintenanceMode,
           adminPinHash: nextAdminHash,
         });
+        try {
+          await fsSetDoc("game_settings/config", saved);
+        } catch (_) {}
         showToast("Settings & bKash/Nagad numbers saved.", "success");
         renderAdminPanel();
       });
     }
   }
 
-  function processAdminTx(txId, approve) {
+  async function processAdminTx(txId, approve) {
     const txs = getTransactions();
     const tx = txs.find((t) => t.id === txId);
     if (!tx || tx.status !== "PENDING") {
@@ -1704,34 +2329,40 @@
       saveUsers(users);
       tx.status = "APPROVED";
       tx.adminNote = "Approved by Admin";
+      syncUserToCloud(user, ["virtualBalance", "updatedAt"]);
     } else {
       tx.status = "REJECTED";
       tx.adminNote = "Rejected by Admin";
     }
     tx.updatedAt = Date.now();
     saveTransactions(txs);
+    try {
+      await fsSetDoc(`wallet_transactions/${tx.id}`, tx, { mergeFields: ["status", "adminNote", "updatedAt"] });
+    } catch (_) {}
     showToast(approve ? "Transaction approved and balance updated." : "Transaction rejected.", "success");
     renderAdminPanel();
   }
 
-  function adjustUserBalance(userId, delta) {
+  async function adjustUserBalance(userId, delta) {
     const users = getUsers();
     const user = users.find((u) => u.userId === userId);
     if (!user) return;
     user.virtualBalance = Math.max(0, Math.min(1000000000, user.virtualBalance + delta));
     user.updatedAt = Date.now();
     saveUsers(users);
-    showToast(`Updated ${user.displayName}'s virtual balance.`, "success");
+    await syncUserToCloud(user, ["virtualBalance", "updatedAt"]);
+    showToast(`Updated ${user.displayName}'s balance.`, "success");
     renderAdminPanel();
   }
 
-  function toggleUserStatus(userId) {
+  async function toggleUserStatus(userId) {
     const users = getUsers();
     const user = users.find((u) => u.userId === userId);
     if (!user) return;
     user.accountStatus = user.accountStatus === "ACTIVE" ? "SUSPENDED" : "ACTIVE";
     user.updatedAt = Date.now();
     saveUsers(users);
+    await syncUserToCloud(user, ["accountStatus", "updatedAt"]);
     showToast(`${user.displayName} is now ${user.accountStatus}.`, "success");
     renderAdminPanel();
   }
@@ -1758,7 +2389,6 @@
 
     document.getElementById("header-balance-chip").addEventListener("click", () => switchPlayerRoute("wallet"));
 
-    // Bet slot controls
     document.querySelectorAll(".bet-slot-card .pill-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         const idx = Number(btn.dataset.slot);
@@ -1812,12 +2442,11 @@
       document.getElementById(`slot-action-${idx}`).addEventListener("click", () => handleSlotAction(idx));
     });
 
-    // Round history modal
     document.getElementById("open-history-modal-btn").addEventListener("click", () => {
       const list = document.getElementById("modal-rounds-list");
       list.innerHTML =
         arena.recentRounds.length === 0
-          ? `<p class="subtext">First round in progress...</p>`
+          ? `<p class="subtext">Waiting for live round...</p>`
           : arena.recentRounds
               .map(
                 (r) => `
@@ -1841,7 +2470,6 @@
       document.getElementById("history-modal").classList.add("hidden");
     });
 
-    // Wallet controls
     document.getElementById("wallet-tab-deposit").addEventListener("click", () => {
       walletTab = "DEPOSIT";
       renderWalletScreen();
@@ -1876,7 +2504,6 @@
     });
     document.getElementById("wallet-form").addEventListener("submit", handleWalletSubmit);
 
-    // Profile controls
     document.getElementById("profile-update-form").addEventListener("submit", handleProfileUpdate);
     document.getElementById("history-tab-bets").addEventListener("click", () => {
       profileHistoryTab = "BETS";
@@ -1892,7 +2519,6 @@
       renderAppRoot();
     });
 
-    // Admin controls
     document.querySelectorAll("#admin-tabs .filter-chip").forEach((chip) => {
       chip.addEventListener("click", () => {
         adminTab = chip.dataset.adminTab;
