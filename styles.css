@@ -799,6 +799,9 @@ input:focus {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  max-height: 420px;
+  overflow-y: auto;
+  padding-right: 4px;
 }
 
 .live-player-row {
