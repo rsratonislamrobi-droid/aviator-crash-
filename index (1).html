@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Aviator Crash — Web Edition</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- AUTH VIEW -->
+  <section id="auth-view" class="auth-view hidden">
+    <div class="auth-shell">
+      <div class="hero-banner">
+        <div class="hero-overlay"></div>
+        <span class="demo-badge">
+          <svg viewBox="0 0 24 24" class="icon-sm" aria-hidden="true"><path fill="currentColor" d="M2.5 19h19v2h-19v-2zm19.57-9.36c-.21-.8-1.04-1.28-1.84-1.06L14.92 10l-6.9-6.43-1.93.51 4.14 7.17-4.97 1.33-1.97-1.54-1.45.39 2.59 4.49L21 11.49c.81-.23 1.28-1.05 1.07-1.85z"/></svg>
+          LIVE
+        </span>
+        <div class="hero-copy">
+          <h1>AVIATOR CRASH</h1>
+          <p>Live Crash Arena • Real-Time Multipliers</p>
+        </div>
+      </div>
+
+      <div class="card auth-card">
+        <div class="auth-header">
+          <div>
+            <h2>Account Login</h2>
+            <p class="subtext">Enter phone number &amp; password</p>
+          </div>
+          <div class="pill-switch" role="tablist" aria-label="Authentication mode">
+            <button type="button" id="tab-login-btn" class="pill-btn active" role="tab" aria-selected="true">Login</button>
+            <button type="button" id="tab-register-btn" class="pill-btn" role="tab" aria-selected="false">Register</button>
+          </div>
+        </div>
+
+        <form id="auth-form" class="auth-form" novalidate>
+          <div class="field-group">
+            <label for="auth-phone">Phone Number</label>
+            <input id="auth-phone" type="text" autocomplete="username" placeholder="01XXXXXXXXX" maxlength="24" required />
+          </div>
+
+          <div class="field-group hidden" id="auth-name-group">
+            <label for="auth-name">Player Name</label>
+            <input id="auth-name" type="text" autocomplete="name" placeholder="Your Display Name" maxlength="40" />
+          </div>
+
+          <div class="field-group">
+            <label for="auth-password" id="auth-password-label">Password</label>
+            <div class="input-with-action">
+              <input id="auth-password" type="password" autocomplete="current-password" placeholder="Enter password" maxlength="32" required />
+              <button type="button" id="toggle-auth-password" class="icon-btn" aria-label="Toggle password visibility">Eye</button>
+            </div>
+          </div>
+
+          <p id="auth-hint" class="auth-hint hidden"></p>
+          <div id="auth-error" class="alert-error hidden" role="alert"></div>
+
+          <button type="submit" id="auth-submit-btn" class="btn btn-green btn-lg">
+            Login &amp; Play
+          </button>
+        </form>
+      </div>
+    </div>
+  </section>
+
+  <!-- SUSPENDED ACCOUNT VIEW -->
+  <section id="suspended-view" class="auth-view hidden">
+    <div class="card suspended-card">
+      <h2 class="text-red">Account Suspended</h2>
+      <p class="subtext">This account was suspended by Admin. Please contact Admin or log out.</p>
+      <button type="button" id="suspended-logout-btn" class="btn btn-red btn-lg">Logout</button>
+    </div>
+  </section>
+
+  <!-- PLAYER APP SHELL -->
+  <div id="player-shell" class="app-shell hidden">
+    <nav class="app-nav" aria-label="Main navigation">
+      <button type="button" class="nav-item active" data-route="game">
+        <svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path fill="currentColor" d="M2.5 19h19v2h-19v-2zm19.57-9.36c-.21-.8-1.04-1.28-1.84-1.06L14.92 10l-6.9-6.43-1.93.51 4.14 7.17-4.97 1.33-1.97-1.54-1.45.39 2.59 4.49L21 11.49c.81-.23 1.28-1.05 1.07-1.85z"/></svg>
+        <span>Play</span>
+      </button>
+      <button type="button" class="nav-item" data-route="wallet">
+        <svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path fill="currentColor" d="M21 18v1c0 1.1-.9 2-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h14c1.1 0 2 .9 2 2v1h-9a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h9zm-9-2h10V8H12v8zm4-2.5c-.83 0-1.5-.67-1.5-1.5s.67-1.5 1.5-1.5 1.5.67 1.5 1.5-.67 1.5-1.5 1.5z"/></svg>
+        <span>Wallet</span>
+      </button>
+      <button type="button" class="nav-item" data-route="profile">
+        <svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path fill="currentColor" d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/></svg>
+        <span>Account</span>
+      </button>
+    </nav>
+
+    <main class="main-content">
+      <!-- GAME SCREEN -->
+      <section id="route-game" class="route-view">
+        <header class="topbar">
+          <div class="brand-lockup">
+            <div class="brand-circle">
+              <svg viewBox="0 0 24 24" class="icon-md" aria-hidden="true"><path fill="currentColor" d="M2.5 19h19v2h-19v-2zm19.57-9.36c-.21-.8-1.04-1.28-1.84-1.06L14.92 10l-6.9-6.43-1.93.51 4.14 7.17-4.97 1.33-1.97-1.54-1.45.39 2.59 4.49L21 11.49c.81-.23 1.28-1.05 1.07-1.85z"/></svg>
+            </div>
+            <div>
+              <h1 class="brand-title">Aviator Crash</h1>
+              <span class="brand-sub">LIVE</span>
+            </div>
+          </div>
+
+          <button type="button" id="header-balance-chip" class="balance-chip" title="Open Wallet">
+            <svg viewBox="0 0 24 24" class="icon-sm" aria-hidden="true"><path fill="currentColor" d="M21 18v1c0 1.1-.9 2-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h14c1.1 0 2 .9 2 2v1h-9a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h9zm-9-2h10V8H12v8z"/></svg>
+            <span id="header-balance-text" class="mono">৳0</span>
+          </button>
+        </header>
+
+        <div class="history-strip-row">
+          <div id="round-history-strip" class="history-strip">
+            <span class="subtext">Waiting for live round...</span>
+          </div>
+          <button type="button" id="open-history-modal-btn" class="icon-btn history-btn" aria-label="Expand round history">History</button>
+        </div>
+
+        <div class="flight-stage card">
+          <canvas id="flight-canvas" width="900" height="360"></canvas>
+          <div class="flight-hud">
+            <span id="round-badge" class="round-badge mono">Round #1</span>
+            <span id="seed-badge" class="seed-badge mono">Seed: --------</span>
+          </div>
+          <div id="flight-center-overlay" class="flight-center-overlay">
+            <div id="phase-status-pill" class="phase-pill">WAITING FOR NEXT ROUND</div>
+            <div id="multiplier-readout" class="multiplier-readout mono">1.00x</div>
+            <div id="countdown-track" class="countdown-track">
+              <div id="countdown-fill" class="countdown-fill"></div>
+            </div>
+          </div>
+          <div id="flight-notification" class="flight-notif hidden">
+            <strong id="flight-notif-title"></strong>
+            <span id="flight-notif-sub"></span>
+          </div>
+        </div>
+
+        <div class="bet-slots-grid">
+          <div class="card bet-slot-card" id="slot-card-1">
+            <div class="slot-header">
+              <span class="slot-title">Bet Slot 1</span>
+              <div class="pill-switch small">
+                <button type="button" class="pill-btn active" data-slot="1" data-mode="manual">Manual</button>
+                <button type="button" class="pill-btn" data-slot="1" data-mode="auto">Auto</button>
+              </div>
+            </div>
+
+            <div class="slot-main">
+              <div class="bet-controls-col">
+                <div class="stepper-row">
+                  <button type="button" class="step-btn" data-slot="1" data-step="-100" aria-label="Decrease bet">-</button>
+                  <input type="number" class="bet-amount-input mono" id="slot-amount-1" value="100" min="10" max="10000000" />
+                  <button type="button" class="step-btn" data-slot="1" data-step="100" aria-label="Increase bet">+</button>
+                </div>
+                <div class="quick-chips">
+                  <button type="button" class="chip-btn" data-slot="1" data-preset="100">৳100</button>
+                  <button type="button" class="chip-btn" data-slot="1" data-preset="500">৳500</button>
+                  <button type="button" class="chip-btn" data-slot="1" data-preset="1000">৳1K</button>
+                  <button type="button" class="chip-btn" data-slot="1" data-preset="5000">৳5K</button>
+                </div>
+              </div>
+
+              <button type="button" id="slot-action-1" class="btn slot-action-btn btn-green">
+                <span class="action-label">BET</span>
+                <span class="action-sub mono">৳100</span>
+              </button>
+            </div>
+
+            <div class="auto-cashout-row">
+              <label class="switch-label">
+                <input type="checkbox" id="slot-autocash-toggle-1" />
+                <span>Auto Cash Out</span>
+              </label>
+              <div class="auto-target-wrap">
+                <input type="number" id="slot-autocash-target-1" class="auto-target-input mono" value="2.00" step="0.10" min="1.05" max="1000" />
+                <span class="mono subtext">x</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="card bet-slot-card" id="slot-card-2">
+            <div class="slot-header">
+              <span class="slot-title">Bet Slot 2</span>
+              <div class="pill-switch small">
+                <button type="button" class="pill-btn active" data-slot="2" data-mode="manual">Manual</button>
+                <button type="button" class="pill-btn" data-slot="2" data-mode="auto">Auto</button>
+              </div>
+            </div>
+
+            <div class="slot-main">
+              <div class="bet-controls-col">
+                <div class="stepper-row">
+                  <button type="button" class="step-btn" data-slot="2" data-step="-100" aria-label="Decrease bet">-</button>
+                  <input type="number" class="bet-amount-input mono" id="slot-amount-2" value="200" min="10" max="10000000" />
+                  <button type="button" class="step-btn" data-slot="2" data-step="100" aria-label="Increase bet">+</button>
+                </div>
+                <div class="quick-chips">
+                  <button type="button" class="chip-btn" data-slot="2" data-preset="100">৳100</button>
+                  <button type="button" class="chip-btn" data-slot="2" data-preset="500">৳500</button>
+                  <button type="button" class="chip-btn" data-slot="2" data-preset="1000">৳1K</button>
+                  <button type="button" class="chip-btn" data-slot="2" data-preset="5000">৳5K</button>
+                </div>
+              </div>
+
+              <button type="button" id="slot-action-2" class="btn slot-action-btn btn-green">
+                <span class="action-label">BET</span>
+                <span class="action-sub mono">৳200</span>
+              </button>
+            </div>
+
+            <div class="auto-cashout-row">
+              <label class="switch-label">
+                <input type="checkbox" id="slot-autocash-toggle-2" />
+                <span>Auto Cash Out</span>
+              </label>
+              <div class="auto-target-wrap">
+                <input type="number" id="slot-autocash-target-2" class="auto-target-input mono" value="2.00" step="0.10" min="1.05" max="1000" />
+                <span class="mono subtext">x</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card live-players-card">
+          <div class="card-header-row">
+            <h3 id="live-players-title">Live Players (0)</h3>
+            <span id="live-pool-text" class="mono text-gold">Pool ৳0</span>
+          </div>
+          <div class="table-header">
+            <span>Player</span>
+            <span>Bet</span>
+            <span>Mult</span>
+            <span>Cashout</span>
+          </div>
+          <div id="live-players-list" class="live-players-list"></div>
+        </div>
+      </section>
+
+      <!-- WALLET SCREEN -->
+      <section id="route-wallet" class="route-view hidden">
+        <div class="section-head">
+          <h2>Wallet</h2>
+          <p class="text-gold">Live bKash &amp; Nagad deposit and withdrawal requests.</p>
+        </div>
+
+        <div class="card wallet-summary-card">
+          <span class="subtext">Available Balance</span>
+          <div id="wallet-balance-value" class="wallet-balance-big mono">৳0</div>
+          <div class="pending-grid">
+            <div class="pending-chip">
+              <span class="subtext">Pending Deposits</span>
+              <strong id="wallet-pending-dep" class="mono">৳0</strong>
+            </div>
+            <div class="pending-chip">
+              <span class="subtext">Pending Withdrawals</span>
+              <strong id="wallet-pending-with" class="mono">৳0</strong>
+            </div>
+          </div>
+        </div>
+
+        <div class="card wallet-form-card">
+          <div class="tab-bar">
+            <button type="button" id="wallet-tab-deposit" class="tab-btn active">Deposit Request</button>
+            <button type="button" id="wallet-tab-withdraw" class="tab-btn">Withdraw Request</button>
+          </div>
+
+          <form id="wallet-form" class="stack-form">
+            <div class="field-group">
+              <label id="wallet-channel-label">Select Deposit Channel (bKash / Nagad)</label>
+              <div class="channel-chips">
+                <button type="button" class="channel-chip active" data-method="bKash">bKash</button>
+                <button type="button" class="channel-chip" data-method="Nagad">Nagad</button>
+                <button type="button" class="channel-chip" data-method="Bank">Bank</button>
+              </div>
+            </div>
+
+            <div id="admin-number-box" class="admin-number-box">
+              <div>
+                <span id="admin-channel-label" class="subtext">Admin bKash Number</span>
+                <div id="admin-channel-number" class="mono text-bold">01700000000</div>
+              </div>
+              <button type="button" id="copy-admin-number-btn" class="btn btn-outline-sm">Copy</button>
+            </div>
+
+            <div class="field-group">
+              <label for="wallet-amount">Amount (৳100 – ৳10,000,000)</label>
+              <input id="wallet-amount" type="number" value="1000" min="100" max="10000000" required />
+              <div class="quick-chips">
+                <button type="button" class="chip-btn wallet-amt-chip" data-amt="500">৳500</button>
+                <button type="button" class="chip-btn wallet-amt-chip" data-amt="1000">৳1,000</button>
+                <button type="button" class="chip-btn wallet-amt-chip" data-amt="5000">৳5,000</button>
+                <button type="button" class="chip-btn wallet-amt-chip" data-amt="10000">৳10,000</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label for="wallet-account" id="wallet-account-label">Sender bKash Number</label>
+              <input id="wallet-account" type="text" placeholder="01XXXXXXXXX" maxlength="30" />
+            </div>
+
+            <div class="field-group" id="wallet-trx-group">
+              <label for="wallet-trx">Transaction ID (TrxID)</label>
+              <input id="wallet-trx" type="text" placeholder="e.g. BKA9X2M7Q1" maxlength="40" />
+            </div>
+
+            <div class="field-group">
+              <label for="wallet-note">Note (optional)</label>
+              <input id="wallet-note" type="text" placeholder="Reference note" maxlength="200" />
+            </div>
+
+            <button type="submit" id="wallet-submit-btn" class="btn btn-green btn-lg">Submit Deposit Request</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h3>Transaction History</h3>
+          <div id="wallet-tx-list" class="list-stack"></div>
+        </div>
+      </section>
+
+      <!-- ACCOUNT & HISTORY SCREEN -->
+      <section id="route-profile" class="route-view hidden">
+        <div class="section-head">
+          <h2>Account &amp; History</h2>
+        </div>
+
+        <div class="card profile-summary-card">
+          <div class="profile-top">
+            <div>
+              <h3 id="profile-display-name">Pilot</h3>
+              <p id="profile-phone" class="mono subtext"></p>
+            </div>
+            <button type="button" id="player-logout-btn" class="btn btn-outline-red">Logout</button>
+          </div>
+          <div class="stats-grid">
+            <div class="metric-box">
+              <span class="subtext">Total Bets</span>
+              <strong id="stat-total-bets" class="mono">0</strong>
+            </div>
+            <div class="metric-box">
+              <span class="subtext">Win Rate</span>
+              <strong id="stat-win-rate" class="mono">0%</strong>
+            </div>
+            <div class="metric-box">
+              <span class="subtext">Total Wagered</span>
+              <strong id="stat-wagered" class="mono">৳0</strong>
+            </div>
+            <div class="metric-box">
+              <span class="subtext">Net Profit</span>
+              <strong id="stat-net-profit" class="mono">৳0</strong>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Profile &amp; 6-Digit Password</h3>
+          <form id="profile-update-form" class="stack-form">
+            <div class="field-group">
+              <label for="profile-name-input">Player Name</label>
+              <input id="profile-name-input" type="text" minlength="2" maxlength="40" required />
+            </div>
+            <div class="field-group">
+              <label for="profile-pin-input">New 6-Digit Password (optional)</label>
+              <input id="profile-pin-input" type="password" inputmode="numeric" placeholder="Leave blank to keep current" maxlength="6" />
+            </div>
+            <button type="submit" class="btn btn-green">Save Changes</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="tab-bar">
+            <button type="button" id="history-tab-bets" class="tab-btn active">My Bets</button>
+            <button type="button" id="history-tab-rounds" class="tab-btn">Recent Rounds</button>
+          </div>
+          <div id="profile-history-list" class="list-stack"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ADMIN PANEL -->
+  <section id="admin-view" class="admin-view hidden">
+    <div class="admin-container">
+      <header class="topbar">
+        <div>
+          <h1>Admin Panel</h1>
+          <span id="admin-subtitle" class="subtext">0 pending requests • 0 bets recorded</span>
+        </div>
+        <button type="button" id="admin-logout-btn" class="btn btn-outline-red">Logout</button>
+      </header>
+
+      <div class="admin-tabs" id="admin-tabs">
+        <button type="button" class="filter-chip active" data-admin-tab="dashboard">Dashboard</button>
+        <button type="button" class="filter-chip" data-admin-tab="bets">Bets</button>
+        <button type="button" class="filter-chip" data-admin-tab="requests">Requests</button>
+        <button type="button" class="filter-chip" data-admin-tab="users">Users</button>
+        <button type="button" class="filter-chip" data-admin-tab="rounds">Rounds</button>
+        <button type="button" class="filter-chip" data-admin-tab="settings">Settings</button>
+      </div>
+
+      <div id="admin-panel-body" class="admin-panel-body"></div>
+    </div>
+  </section>
+
+  <!-- ROUND HISTORY MODAL -->
+  <div id="history-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="history-modal-title">
+    <div class="modal-card">
+      <div class="card-header-row">
+        <h3 id="history-modal-title">Round Multiplier History</h3>
+        <button type="button" id="close-history-modal-btn" class="btn btn-outline-sm">Close</button>
+      </div>
+      <div id="modal-rounds-list" class="list-stack modal-scroll"></div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
