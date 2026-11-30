@@ -531,8 +531,14 @@
   // --- Shared Cloud Polling & Sync ---
   async function syncSettingsFromCloud() {
     try {
-      const remote = await fsGetDoc("game_settings/config");
+      let remote = await fsGetDoc("game_settings/config");
+      if (!remote) {
+        remote = await fsGetDoc(`game_settings/${encodeURIComponent("Aviator Crash")}`);
+      }
       if (remote) {
+        if (remote.maintenanceMode === undefined && remote.maintenance_mode !== undefined) {
+          remote.maintenanceMode = Boolean(remote.maintenance_mode);
+        }
         saveSettings(remote);
       }
     } catch (_) {}
