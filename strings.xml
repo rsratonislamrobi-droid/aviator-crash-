@@ -1,0 +1,68 @@
+<resources>
+    <string name="app_name">Aviator Crash</string>
+    <string name="demo_virtual_badge">LIVE</string>
+    <string name="demo_disclaimer_short">Live Crash Arena • Real-Time Multipliers</string>
+
+    <string name="player_login_title">Account Login</string>
+    <string name="player_login_subtitle">Enter phone number &amp; password</string>
+    <string name="tab_login">Login</string>
+    <string name="tab_register">Register</string>
+    <string name="phone_number_label">Phone Number</string>
+    <string name="player_name_label">Player Name</string>
+    <string name="password_login_label">Password</string>
+    <string name="six_digit_password_label">6-Digit Password</string>
+    <string name="new_six_digit_password_optional">New 6-Digit Password (optional)</string>
+    <string name="login_with_phone_pin">Login &amp; Play</string>
+    <string name="register_and_play">Create Account &amp; Play</string>
+
+    <string name="admin_panel_title">Admin Panel</string>
+    <string name="round_profit_ledger_title">Per-Round Bet &amp; Profit Ledger</string>
+    <string name="recent_rounds_profit_title">Recent Rounds &amp; Profit</string>
+
+    <string name="waiting_for_next_round">WAITING FOR NEXT ROUND</string>
+    <string name="flew_away">FLEW AWAY!</string>
+    <string name="no_recent_rounds_yet">Waiting for live round...</string>
+    <string name="live_bets_header">Live Players (%1$d)</string>
+    <string name="round_history_title">Round Multiplier History</string>
+
+    <string name="mode_manual">Manual</string>
+    <string name="mode_auto">Auto</string>
+    <string name="action_bet">BET</string>
+    <string name="action_cancel">CANCEL</string>
+    <string name="action_cash_out">CASH OUT</string>
+    <string name="action_wait">FLYING</string>
+    <string name="auto_cash_out">Auto Cash Out</string>
+
+    <string name="wallet_title">Wallet</string>
+    <string name="wallet_demo_notice">Live bKash &amp; Nagad deposit and withdrawal requests.</string>
+    <string name="available_virtual_balance">Available Balance</string>
+    <string name="pending_deposits">Pending Deposits</string>
+    <string name="pending_withdrawals">Pending Withdrawals</string>
+    <string name="select_deposit_method">Select Deposit Channel (bKash / Nagad)</string>
+    <string name="select_withdraw_method">Select Withdraw Channel (bKash / Nagad)</string>
+    <string name="admin_channel_number_label">Admin %1$s Number</string>
+    <string name="not_configured_by_admin">Not set by Admin</string>
+    <string name="deposit_trx_id_label">Transaction ID (TrxID)</string>
+    <string name="transaction_history">Transaction History</string>
+    <string name="no_transactions_yet">No deposit or withdrawal requests yet.</string>
+
+    <string name="admin_total_bets_placed">Total Bets Placed</string>
+    <string name="admin_total_house_profit">Total House Profit</string>
+    <string name="recent_bets_profit_title">Recent Bets &amp; Profit</string>
+    <string name="all_bets_profit_ledger">All Bets &amp; Profit Ledger</string>
+    <string name="payout_profit_split_title">95% Win / 5% House Profit Monitor</string>
+    <string name="admin_bkash_number_label">Admin bKash Number</string>
+    <string name="admin_nagad_number_label">Admin Nagad Number</string>
+
+    <string name="profile_and_history_title">Account &amp; History</string>
+    <string name="account_security_title">Profile &amp; 6-Digit Password</string>
+
+    <string name="cd_hero_banner">Aviator red airplane flying over dark purple night sky</string>
+    <string name="cd_toggle_password">Toggle password visibility</string>
+    <string name="cd_wallet">Wallet balance</string>
+    <string name="cd_round_history">Expand round history</string>
+    <string name="cd_decrease_bet">Decrease bet amount</string>
+    <string name="cd_increase_bet">Increase bet amount</string>
+    <string name="cd_copy_user_id">Copy User ID</string>
+    <string name="cd_copy_payment_number">Copy payment number</string>
+</resources>
