@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "1002741353794",
+    "project_id": "seraphic-camp-456604-d6",
+    "storage_bucket": "seraphic-camp-456604-d6.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1002741353794:android:7ffc6af2a450ffd4650cdb",
+        "android_client_info": {
+          "package_name": "com.aistudio.aviatorcrash.rk7m2p"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "1002741353794-mhf7nedgmjtdv6s6tbar4sbfbvo2pcpg.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBVx8-gz8-D8WN3oTx4JfboMIVJ4ewIq94"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "1002741353794-mhf7nedgmjtdv6s6tbar4sbfbvo2pcpg.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
