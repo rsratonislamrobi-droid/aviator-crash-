@@ -41,7 +41,7 @@ interface AviatorDao {
     @Query("SELECT * FROM bets ORDER BY createdAt DESC LIMIT 200")
     fun observeAllBets(): Flow<List<BetRecord>>
 
-    @Insert
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBet(bet: BetRecord)
 
     @Query("SELECT * FROM rounds WHERE createdByUserId = :userId ORDER BY createdAt DESC LIMIT 100")
@@ -50,7 +50,7 @@ interface AviatorDao {
     @Query("SELECT * FROM rounds ORDER BY createdAt DESC LIMIT 120")
     fun observeAllRounds(): Flow<List<GameRound>>
 
-    @Insert
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertRound(round: GameRound)
 
     @Query("SELECT * FROM wallet_transactions WHERE userId = :userId ORDER BY createdAt DESC LIMIT 200")
@@ -62,7 +62,7 @@ interface AviatorDao {
     @Query("SELECT * FROM wallet_transactions WHERE id = :txId LIMIT 1")
     suspend fun getTransactionById(txId: Long): WalletTransaction?
 
-    @Insert
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertTransaction(tx: WalletTransaction)
 
     @Update

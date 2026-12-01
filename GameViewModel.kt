@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -141,23 +142,44 @@ class GameViewModel(
     private val _arenaState = MutableStateFlow(GameArenaUiState())
     val arenaState: StateFlow<GameArenaUiState> = _arenaState.asStateFlow()
 
-    private val liveArenaState: StateFlow<LiveArenaState?> = repository.observeLiveArenaState()
-        .catch { error ->
-            if (error is CancellationException) throw error
-            emit(null)
-        }
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.Eagerly,
-            initialValue = null,
-        )
+    private val _polledLiveArenaState = MutableStateFlow<LiveArenaState?>(null)
+    private val _listenerLastEmitMs = MutableStateFlow(0L)
+
+    private val liveArenaState: StateFlow<LiveArenaState?> = combine(
+        repository.observeLiveArenaState()
+            .map { state ->
+                if (state != null) {
+                    _listenerLastEmitMs.value = System.currentTimeMillis()
+                }
+                state
+            }
+            .catch { error ->
+                if (error is CancellationException) throw error
+                emit(null)
+            },
+        _polledLiveArenaState,
+    ) { streamed, polled ->
+        pickNewerArena(streamed, polled)
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = null,
+    )
+
+    private val _polledLiveBets = MutableStateFlow<List<LiveBetRecord>>(emptyList())
 
     private val remoteLiveBetsState: StateFlow<List<LiveBetRecord>> = liveArenaState
         .map { it?.roundNumber ?: 0L }
         .distinctUntilChanged()
         .flatMapLatest { roundNum ->
             if (roundNum > 0L && repository.isCloudSyncEnabled) {
-                repository.observeLiveBetsForRound(roundNum)
+                combine(
+                    repository.observeLiveBetsForRound(roundNum),
+                    _polledLiveBets,
+                ) { streamed, polled ->
+                    val filteredPolled = polled.filter { it.roundNumber == roundNum }
+                    if (streamed.isNotEmpty() || filteredPolled.isEmpty()) streamed else filteredPolled
+                }
             } else {
                 flowOf(emptyList())
             }
@@ -197,6 +219,9 @@ class GameViewModel(
     private var lastTransitionKey: String? = null
     private var lastTransitionAttemptAtMs: Long = 0L
     private var lastInitAttemptAtMs: Long = 0L
+    private var lastActivePollAtMs: Long = 0L
+    private var activePollInFlight: Boolean = false
+    private val startupGraceUntilMs: Long = System.currentTimeMillis() + 4500L
     private var botExtensionAttemptedRound: Long = -1L
     private var botExtensionPendingUntilMs: Long = 0L
     private var hadRealBetsInRound: Boolean = false
@@ -241,9 +266,22 @@ class GameViewModel(
 
         if (repository.isCloudSyncEnabled) {
             viewModelScope.launch {
+                repository.syncServerClock(currentUserId)
                 val settings = settingsState.value
                 lastInitAttemptAtMs = System.currentTimeMillis()
-                repository.ensureLiveArenaInitialized(settings.houseEdgePercent, settings.maxMultiplier)
+                val snapshot = repository.fetchLiveArenaSnapshotOnce()
+                if (snapshot != null) {
+                    _polledLiveArenaState.value = snapshot
+                } else {
+                    repository.ensureLiveArenaInitialized(settings.houseEdgePercent, settings.maxMultiplier)
+                    repository.fetchLiveArenaSnapshotOnce()?.let { _polledLiveArenaState.value = it }
+                }
+            }
+            viewModelScope.launch {
+                while (isActive) {
+                    delay(45_000L)
+                    repository.syncServerClock(currentUserId)
+                }
             }
         }
 
@@ -545,25 +583,81 @@ class GameViewModel(
         }
     }
 
+    private fun pickNewerArena(a: LiveArenaState?, b: LiveArenaState?): LiveArenaState? {
+        if (a == null) return b
+        if (b == null) return a
+        if (a.roundNumber != b.roundNumber) return if (a.roundNumber > b.roundNumber) a else b
+        fun phaseRank(p: String): Int = when (p) {
+            "WAITING" -> 0
+            "FLYING" -> 1
+            else -> 2
+        }
+        val ra = phaseRank(a.phase)
+        val rb = phaseRank(b.phase)
+        if (ra != rb) return if (ra > rb) a else b
+        if (a.targetCrashMultiplier != b.targetCrashMultiplier) {
+            return if (a.targetCrashMultiplier > b.targetCrashMultiplier) a else b
+        }
+        return if (a.updatedAt >= b.updatedAt) a else b
+    }
+
+    private fun triggerActiveCloudPollIfNeeded(nowWallMs: Long, minIntervalMs: Long) {
+        if (!repository.isCloudSyncEnabled || activePollInFlight) return
+        if (nowWallMs - lastActivePollAtMs < minIntervalMs) return
+        lastActivePollAtMs = nowWallMs
+        activePollInFlight = true
+        viewModelScope.launch {
+            try {
+                val fresh = repository.fetchLiveArenaSnapshotOnce()
+                if (fresh != null) {
+                    _polledLiveArenaState.value = pickNewerArena(_polledLiveArenaState.value, fresh)
+                    val bets = repository.fetchLiveBetsOnce(fresh.roundNumber)
+                    if (bets != null) {
+                        _polledLiveBets.value = bets
+                    }
+                }
+            } finally {
+                activePollInFlight = false
+            }
+        }
+    }
+
     private fun startSharedFlightLoop() {
         viewModelScope.launch {
             while (isActive) {
                 val settings = settingsState.value
                 val remote = liveArenaState.value
+                val wallNowMs = System.currentTimeMillis()
 
                 if (remote != null) {
                     driveSynchronizedRound(remote, settings)
+                    // Keep listener backed up by a light heartbeat poll every 3s if stream stalls across Wi-Fi/Mobile Data switch
+                    if (wallNowMs - _listenerLastEmitMs.value >= 3000L) {
+                        triggerActiveCloudPollIfNeeded(wallNowMs, 2500L)
+                    }
                 } else {
                     if (repository.isCloudSyncEnabled) {
-                        val now = System.currentTimeMillis()
-                        if (now - lastInitAttemptAtMs >= 3000L) {
-                            lastInitAttemptAtMs = now
+                        triggerActiveCloudPollIfNeeded(wallNowMs, 1200L)
+                        if (wallNowMs - lastInitAttemptAtMs >= 3000L) {
+                            lastInitAttemptAtMs = wallNowMs
                             launch {
                                 repository.ensureLiveArenaInitialized(settings.houseEdgePercent, settings.maxMultiplier)
                             }
                         }
+                        if (wallNowMs < startupGraceUntilMs) {
+                            _arenaState.update { state ->
+                                state.copy(
+                                    phase = FlightPhase.WAITING,
+                                    countdownSeconds = ((startupGraceUntilMs - wallNowMs).coerceAtLeast(0L) / 1000.0).coerceAtMost(WAITING_DURATION_SEC),
+                                    currentMultiplier = 1.00,
+                                )
+                            }
+                        } else {
+                            driveDeterministicFallbackRound(settings)
+                        }
+                    } else {
+                        driveDeterministicFallbackRound(settings)
                     }
-                    driveDeterministicFallbackRound(settings)
                 }
 
                 delay(33L)
@@ -573,20 +667,20 @@ class GameViewModel(
 
     private fun driveSynchronizedRound(remote: LiveArenaState, settings: GameSettings) {
         val phaseKey = "${remote.roundNumber}:${remote.phase}"
-        val nowMs = System.currentTimeMillis()
+        val serverNowMs = repository.currentServerTimeMs()
+        val wallNowMs = System.currentTimeMillis()
 
         if (lastPhaseKey != phaseKey) {
-            val isFirstSnapshot = lastPhaseKey == null
             lastPhaseKey = phaseKey
-            val skewDiff = nowMs - remote.phaseStartedAtMs
-            localPhaseStartMs = if (isFirstSnapshot && skewDiff in 0L..60_000L) {
-                remote.phaseStartedAtMs
+            val skewDiff = serverNowMs - remote.phaseStartedAtMs
+            localPhaseStartMs = if (skewDiff in -2_000L..120_000L) {
+                remote.phaseStartedAtMs.coerceAtMost(serverNowMs)
             } else {
-                nowMs
+                serverNowMs
             }
         }
 
-        val elapsedSec = ((nowMs - localPhaseStartMs).coerceAtLeast(0L)) / 1000.0
+        val elapsedSec = ((serverNowMs - localPhaseStartMs).coerceAtLeast(0L)) / 1000.0
 
         when (remote.phase) {
             "WAITING" -> {
@@ -608,13 +702,21 @@ class GameViewModel(
                     )
                 }
 
-                if (remaining <= 0.0 && canAttemptTransition("FLYING:${remote.roundNumber}", nowMs)) {
-                    viewModelScope.launch {
-                        repository.advanceLiveArenaToFlying(
-                            expectedRound = remote.roundNumber,
-                            houseEdgePercent = settings.houseEdgePercent,
-                            maxMultiplier = settings.maxMultiplier,
-                        )
+                if (remaining <= 0.0) {
+                    if (canAttemptTransition("FLYING:${remote.roundNumber}", serverNowMs)) {
+                        viewModelScope.launch {
+                            repository.advanceLiveArenaToFlying(
+                                expectedRound = remote.roundNumber,
+                                houseEdgePercent = settings.houseEdgePercent,
+                                maxMultiplier = settings.maxMultiplier,
+                            )
+                            repository.fetchLiveArenaSnapshotOnce()?.let {
+                                _polledLiveArenaState.value = pickNewerArena(_polledLiveArenaState.value, it)
+                            }
+                        }
+                    }
+                    if (elapsedSec > WAITING_DURATION_SEC + 1.5) {
+                        triggerActiveCloudPollIfNeeded(wallNowMs, 1500L)
                     }
                 }
             }
@@ -643,21 +745,27 @@ class GameViewModel(
 
                 updateBotCashoutsForMultiplier(remote.roundNumber, remote.serverSeedHash, displayMult)
                 checkAutoCashouts()
-                maybeExtendFlightForBots(remote, nowMs)
+                maybeExtendFlightForBots(remote, serverNowMs)
 
-                val crashMult = computeCrashTriggerIfReached(displayMult, remote.targetCrashMultiplier, nowMs)
-                if (crashMult != null && canAttemptTransition("CRASH:${remote.roundNumber}", nowMs)) {
-                    val realPlayersSnapshot = _arenaState.value.livePlayers.filter { !it.isBot }
-                    viewModelScope.launch {
-                        repository.advanceLiveArenaToCrashed(
-                            expectedRound = remote.roundNumber,
-                            crashMultiplier = crashMult,
-                            createdByUserId = currentUserId,
-                            totalPlayers = realPlayersSnapshot.size.toLong(),
-                            totalBetVolume = realPlayersSnapshot.sumOf { it.betAmount },
-                            totalPayoutVolume = realPlayersSnapshot.sumOf { it.payoutAmount },
-                        )
+                val crashMult = computeCrashTriggerIfReached(displayMult, remote.targetCrashMultiplier, serverNowMs)
+                if (crashMult != null) {
+                    if (canAttemptTransition("CRASH:${remote.roundNumber}", serverNowMs)) {
+                        val realPlayersSnapshot = _arenaState.value.livePlayers.filter { !it.isBot }
+                        viewModelScope.launch {
+                            repository.advanceLiveArenaToCrashed(
+                                expectedRound = remote.roundNumber,
+                                crashMultiplier = crashMult,
+                                createdByUserId = currentUserId,
+                                totalPlayers = realPlayersSnapshot.size.toLong(),
+                                totalBetVolume = realPlayersSnapshot.sumOf { it.betAmount },
+                                totalPayoutVolume = realPlayersSnapshot.sumOf { it.payoutAmount },
+                            )
+                            repository.fetchLiveArenaSnapshotOnce()?.let {
+                                _polledLiveArenaState.value = pickNewerArena(_polledLiveArenaState.value, it)
+                            }
+                        }
                     }
+                    triggerActiveCloudPollIfNeeded(wallNowMs, 1500L)
                 }
             }
 
@@ -682,13 +790,21 @@ class GameViewModel(
                     )
                 }
 
-                if (elapsedSec >= CRASHED_DURATION_SEC && canAttemptTransition("NEXT:${remote.roundNumber}", nowMs)) {
-                    viewModelScope.launch {
-                        repository.advanceLiveArenaToNextRound(
-                            expectedRound = remote.roundNumber,
-                            houseEdgePercent = settings.houseEdgePercent,
-                            maxMultiplier = settings.maxMultiplier,
-                        )
+                if (elapsedSec >= CRASHED_DURATION_SEC) {
+                    if (canAttemptTransition("NEXT:${remote.roundNumber}", serverNowMs)) {
+                        viewModelScope.launch {
+                            repository.advanceLiveArenaToNextRound(
+                                expectedRound = remote.roundNumber,
+                                houseEdgePercent = settings.houseEdgePercent,
+                                maxMultiplier = settings.maxMultiplier,
+                            )
+                            repository.fetchLiveArenaSnapshotOnce()?.let {
+                                _polledLiveArenaState.value = pickNewerArena(_polledLiveArenaState.value, it)
+                            }
+                        }
+                    }
+                    if (elapsedSec > CRASHED_DURATION_SEC + 1.5) {
+                        triggerActiveCloudPollIfNeeded(wallNowMs, 1500L)
                     }
                 }
             }

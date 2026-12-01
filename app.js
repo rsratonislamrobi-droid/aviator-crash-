@@ -263,9 +263,34 @@
 
   let cloudReachable = true;
   let cloudPermissionWarned = false;
+  let serverClockOffsetMs = 0;
 
-  async function fsGetDoc(path) {
-    const resp = await fetch(`${FIRESTORE_BASE}/${path}`);
+  function serverNowMs() {
+    return Date.now() + serverClockOffsetMs;
+  }
+
+  function updateClockFromServerUpdateTime(updateTimeIso, reqStartMs, reqEndMs) {
+    if (!updateTimeIso) return;
+    const serverTs = Date.parse(updateTimeIso);
+    const rtt = reqEndMs - reqStartMs;
+    if (Number.isFinite(serverTs) && rtt >= 0 && rtt <= 5000) {
+      const midpoint = reqStartMs + rtt / 2;
+      serverClockOffsetMs = serverTs - midpoint;
+    }
+  }
+
+  async function fetchWithTimeout(url, options = {}, timeoutMs = 7000) {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      return await fetch(url, controller ? { ...options, signal: controller.signal } : options);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async function fsGetDoc(path, timeoutMs = 7000) {
+    const resp = await fetchWithTimeout(`${FIRESTORE_BASE}/${path}`, {}, timeoutMs);
     if (resp.status === 404) return null;
     if (resp.status === 403) {
       cloudPermissionWarned = true;
@@ -277,7 +302,7 @@
     return decodeFsDoc(data);
   }
 
-  async function fsSetDoc(path, obj, options = {}) {
+  async function fsSetDoc(path, obj, options = {}, timeoutMs = 9000) {
     const params = [];
     if (options.mergeFields) {
       options.mergeFields.forEach((f) => params.push(`updateMask.fieldPaths=${encodeURIComponent(f)}`));
@@ -288,11 +313,17 @@
       params.push(`currentDocument.updateTime=${encodeURIComponent(options.updateTime)}`);
     }
     const qs = params.length ? `?${params.join("&")}` : "";
-    const resp = await fetch(`${FIRESTORE_BASE}/${path}${qs}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ fields: encodeFsFields(obj) }),
-    });
+    const t0 = Date.now();
+    const resp = await fetchWithTimeout(
+      `${FIRESTORE_BASE}/${path}${qs}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fields: encodeFsFields(obj) }),
+      },
+      timeoutMs
+    );
+    const t1 = Date.now();
     if (resp.status === 403) {
       cloudPermissionWarned = true;
       throw new Error("PERMISSION_DENIED");
@@ -303,18 +334,22 @@
     if (!resp.ok) throw new Error(`HTTP_${resp.status}`);
     const data = await resp.json();
     cloudReachable = true;
-    return { doc: decodeFsDoc(data) };
+    const decoded = decodeFsDoc(data);
+    if (decoded && decoded._updateTime) {
+      updateClockFromServerUpdateTime(decoded._updateTime, t0, t1);
+    }
+    return { doc: decoded };
   }
 
-  async function fsDeleteDoc(path) {
-    const resp = await fetch(`${FIRESTORE_BASE}/${path}`, { method: "DELETE" });
+  async function fsDeleteDoc(path, timeoutMs = 7000) {
+    const resp = await fetchWithTimeout(`${FIRESTORE_BASE}/${path}`, { method: "DELETE" }, timeoutMs);
     if (!resp.ok && resp.status !== 404) {
       throw new Error(`HTTP_${resp.status}`);
     }
   }
 
-  async function fsListCollection(colPath, pageSize = 200) {
-    const resp = await fetch(`${FIRESTORE_BASE}/${colPath}?pageSize=${pageSize}`);
+  async function fsListCollection(colPath, pageSize = 250, timeoutMs = 8000) {
+    const resp = await fetchWithTimeout(`${FIRESTORE_BASE}/${colPath}?pageSize=${pageSize}`, {}, timeoutMs);
     if (resp.status === 403) {
       cloudPermissionWarned = true;
       throw new Error("PERMISSION_DENIED");
@@ -325,7 +360,34 @@
     return (data.documents || []).map(decodeFsDoc).filter(Boolean);
   }
 
-  async function fsRunEqualityQuery(collectionId, fieldPath, value, valueType = "stringValue") {
+  async function fsListCollectionOrdered(collectionId, orderField, limitCount = 250, timeoutMs = 8000) {
+    const body = {
+      structuredQuery: {
+        from: [{ collectionId }],
+        orderBy: [{ field: { fieldPath: orderField }, direction: "DESCENDING" }],
+        limit: limitCount,
+      },
+    };
+    const resp = await fetchWithTimeout(
+      `${FIRESTORE_BASE}:runQuery`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+      timeoutMs
+    );
+    if (resp.status === 403) {
+      cloudPermissionWarned = true;
+      throw new Error("PERMISSION_DENIED");
+    }
+    if (!resp.ok) throw new Error(`HTTP_${resp.status}`);
+    const rows = await resp.json();
+    cloudReachable = true;
+    return rows.filter((r) => r.document).map((r) => decodeFsDoc(r.document)).filter(Boolean);
+  }
+
+  async function fsRunEqualityQuery(collectionId, fieldPath, value, valueType = "stringValue", timeoutMs = 7000) {
     const body = {
       structuredQuery: {
         from: [{ collectionId }],
@@ -336,14 +398,18 @@
             value: { [valueType]: valueType === "integerValue" ? String(value) : value },
           },
         },
-        limit: 100,
+        limit: 150,
       },
     };
-    const resp = await fetch(`${FIRESTORE_BASE}:runQuery`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
+    const resp = await fetchWithTimeout(
+      `${FIRESTORE_BASE}:runQuery`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+      timeoutMs
+    );
     if (resp.status === 403) {
       cloudPermissionWarned = true;
       throw new Error("PERMISSION_DENIED");
@@ -458,6 +524,8 @@
   let adminBetFilter = "ALL";
   let flightLoopHandle = null;
   let cloudPollHandle = null;
+  let metaPollHandle = null;
+  let adminPollHandle = null;
 
   const BOT_PLAYER_COUNT = 200;
   const WAITING_DURATION_SEC = 4.8;
@@ -476,7 +544,10 @@
   let lastTransitionKey = null;
   let lastTransitionAt = 0;
   let cloudPollInFlight = false;
-  let lastMetaPollAt = 0;
+  let metaPollInFlight = false;
+  let adminPollInFlight = false;
+  let walletSubmitInFlight = false;
+  let startupGraceUntil = 0;
   let botExtensionAttemptedRound = -1;
   let botExtensionPendingUntil = 0;
   let hadRealBetsInRound = false;
@@ -627,13 +698,40 @@
     } catch (_) {}
   }
 
+  function pickNewerRemoteArena(a, b) {
+    if (!a) return b;
+    if (!b) return a;
+    if ((a.roundNumber || 0) !== (b.roundNumber || 0)) {
+      return (a.roundNumber || 0) > (b.roundNumber || 0) ? a : b;
+    }
+    const rank = (p) => (p === "WAITING" ? 0 : p === "FLYING" ? 1 : 2);
+    const ra = rank(a.phase);
+    const rb = rank(b.phase);
+    if (ra !== rb) return ra > rb ? a : b;
+    if ((a.targetCrashMultiplier || 0) !== (b.targetCrashMultiplier || 0)) {
+      return (a.targetCrashMultiplier || 0) > (b.targetCrashMultiplier || 0) ? a : b;
+    }
+    return (a.updatedAt || 0) >= (b.updatedAt || 0) ? a : b;
+  }
+
+  async function syncServerClockWeb() {
+    try {
+      await fsSetDoc(
+        "live_arena/clock_probe",
+        { webPingAt: Date.now() },
+        { mergeFields: ["webPingAt"] },
+        5000
+      );
+    } catch (_) {}
+  }
+
   async function pollCloudLiveState() {
     if (cloudPollInFlight) return;
     cloudPollInFlight = true;
     try {
-      const doc = await fsGetDoc("live_arena/current");
+      const doc = await fsGetDoc("live_arena/current", 5500);
       if (doc && doc.roundNumber > 0) {
-        remoteArena = doc;
+        remoteArena = pickNewerRemoteArena(remoteArena, doc);
       } else if (!doc && cloudReachable) {
         await ensureCloudArenaInitialized();
       }
@@ -641,40 +739,10 @@
       const activeRound = remoteArena ? remoteArena.roundNumber : arena.roundNumber;
       if (activeRound > 0) {
         try {
-          const bets = await fsRunEqualityQuery("live_bets", "roundNumber", activeRound, "integerValue");
+          const bets = await fsRunEqualityQuery("live_bets", "roundNumber", activeRound, "integerValue", 5500);
           remoteLiveBets = bets;
           rebuildLivePlayers();
         } catch (_) {}
-      }
-
-      const now = Date.now();
-      if (now - lastMetaPollAt >= 2000) {
-        lastMetaPollAt = now;
-        await syncGlobalRoundsFromCloud();
-        await syncSettingsFromCloud();
-        const user = getCurrentUser();
-        if (user) {
-          try {
-            const remoteUser = await fsGetDoc(`users/${user.userId}`);
-            if (remoteUser) {
-              upsertUserCache(remoteUser);
-              if (remoteUser.accountStatus === "SUSPENDED") {
-                renderAppRoot();
-              } else if (currentRoute === "game") {
-                renderGameHeaderAndSlots();
-              } else if (currentRoute === "wallet") {
-                renderWalletScreen();
-              }
-            }
-            const remoteTxs = await fsRunEqualityQuery("wallet_transactions", "userId", user.userId);
-            if (remoteTxs) {
-              const others = getTransactions().filter((t) => t.userId !== user.userId);
-              const merged = [...remoteTxs, ...others].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-              saveTransactions(merged);
-              if (currentRoute === "wallet") renderWalletScreen();
-            }
-          } catch (_) {}
-        }
       }
     } catch (err) {
       if (err && err.message === "PERMISSION_DENIED") {
@@ -685,14 +753,61 @@
     }
   }
 
+  async function pollCloudMetadata() {
+    if (metaPollInFlight) return;
+    metaPollInFlight = true;
+    try {
+      await Promise.allSettled([
+        syncGlobalRoundsFromCloud(),
+        syncSettingsFromCloud(),
+        (async () => {
+          const user = getCurrentUser();
+          if (!user) return;
+          const remoteUser = await fsGetDoc(`users/${user.userId}`);
+          if (remoteUser) {
+            upsertUserCache(remoteUser);
+            if (remoteUser.accountStatus === "SUSPENDED") {
+              renderAppRoot();
+            } else if (currentRoute === "game") {
+              renderGameHeaderAndSlots();
+            } else if (currentRoute === "wallet") {
+              renderWalletScreen();
+            }
+          }
+          const remoteTxs = await fsRunEqualityQuery("wallet_transactions", "userId", user.userId);
+          if (remoteTxs) {
+            const others = getTransactions().filter((t) => t.userId !== user.userId);
+            const merged = [...remoteTxs, ...others].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+            saveTransactions(merged);
+            if (currentRoute === "wallet") renderWalletScreen();
+          }
+        })(),
+      ]);
+    } catch (_) {
+    } finally {
+      metaPollInFlight = false;
+    }
+  }
+
   function startCloudPolling() {
-    if (cloudPollHandle) return;
-    pollCloudLiveState();
-    cloudPollHandle = setInterval(() => {
-      if (getSession().type === "player") {
-        pollCloudLiveState();
-      }
-    }, 550);
+    if (!cloudPollHandle) {
+      startupGraceUntil = Date.now() + 4500;
+      syncServerClockWeb();
+      pollCloudLiveState();
+      cloudPollHandle = setInterval(() => {
+        if (getSession().type === "player") {
+          pollCloudLiveState();
+        }
+      }, 650);
+    }
+    if (!metaPollHandle) {
+      pollCloudMetadata();
+      metaPollHandle = setInterval(() => {
+        if (getSession().type === "player") {
+          pollCloudMetadata();
+        }
+      }, 3000);
+    }
   }
 
   function stopCloudPolling() {
@@ -700,13 +815,33 @@
       clearInterval(cloudPollHandle);
       cloudPollHandle = null;
     }
+    if (metaPollHandle) {
+      clearInterval(metaPollHandle);
+      metaPollHandle = null;
+    }
+  }
+
+  function startAdminPolling() {
+    if (adminPollHandle) return;
+    adminPollHandle = setInterval(() => {
+      if (getSession().type === "admin") {
+        syncAndRenderAdminPanel({ background: true });
+      }
+    }, 3500);
+  }
+
+  function stopAdminPolling() {
+    if (adminPollHandle) {
+      clearInterval(adminPollHandle);
+      adminPollHandle = null;
+    }
   }
 
   if (broadcast) {
     broadcast.onmessage = (ev) => {
       if (!ev || !ev.data) return;
       if (ev.data.type === "ARENA_UPDATE" && ev.data.arena) {
-        remoteArena = ev.data.arena;
+        remoteArena = pickNewerRemoteArena(remoteArena, ev.data.arena);
       } else if (ev.data.type === "BETS_REFRESH") {
         pollCloudLiveState();
       }
@@ -731,8 +866,11 @@
       stopCloudPolling();
       adminView.classList.remove("hidden");
       syncAndRenderAdminPanel();
+      startAdminPolling();
       return;
     }
+
+    stopAdminPolling();
 
     if (session.type === "player") {
       const user = getCurrentUser();
@@ -1000,7 +1138,7 @@
     } catch (_) {}
     const initialRound = Math.max(1, latestRoundNum + 1);
     const { crashPoint, seedHash } = generateSharedCrashOutcome(initialRound, settings);
-    const now = Date.now();
+    const now = serverNowMs();
     const initObj = {
       roundNumber: initialRound,
       phase: "WAITING",
@@ -1012,14 +1150,14 @@
     };
     const res = await fsSetDoc("live_arena/current", initObj, { exists: false });
     if (res && res.doc) {
-      remoteArena = res.doc;
+      remoteArena = pickNewerRemoteArena(remoteArena, res.doc);
       if (broadcast) broadcast.postMessage({ type: "ARENA_UPDATE", arena: remoteArena });
     }
   }
 
   async function advanceCloudArenaToFlying(expectedDoc) {
     if (!expectedDoc || expectedDoc.phase !== "WAITING") return;
-    const now = Date.now();
+    const now = serverNowMs();
     const patch = {
       ...expectedDoc,
       phase: "FLYING",
@@ -1029,7 +1167,7 @@
     try {
       const res = await fsSetDoc("live_arena/current", patch, { updateTime: expectedDoc._updateTime });
       if (res && res.doc) {
-        remoteArena = res.doc;
+        remoteArena = pickNewerRemoteArena(remoteArena, res.doc);
         if (broadcast) broadcast.postMessage({ type: "ARENA_UPDATE", arena: remoteArena });
       }
     } catch (_) {}
@@ -1038,7 +1176,7 @@
   async function extendCloudArenaForBots(expectedDoc, boostedCrashMultiplier) {
     if (!expectedDoc || expectedDoc.phase !== "FLYING") return;
     if ((expectedDoc.targetCrashMultiplier || 0) >= boostedCrashMultiplier) return;
-    const now = Date.now();
+    const now = serverNowMs();
     const patch = {
       ...expectedDoc,
       targetCrashMultiplier: boostedCrashMultiplier,
@@ -1047,7 +1185,7 @@
     try {
       const res = await fsSetDoc("live_arena/current", patch, { updateTime: expectedDoc._updateTime });
       if (res && res.doc) {
-        remoteArena = res.doc;
+        remoteArena = pickNewerRemoteArena(remoteArena, res.doc);
         if (broadcast) broadcast.postMessage({ type: "ARENA_UPDATE", arena: remoteArena });
       }
     } catch (_) {}
@@ -1055,7 +1193,7 @@
 
   async function advanceCloudArenaToCrashed(expectedDoc, crashMult, userId, players) {
     if (!expectedDoc || expectedDoc.phase !== "FLYING") return;
-    const now = Date.now();
+    const now = serverNowMs();
     const patch = {
       ...expectedDoc,
       phase: "CRASHED",
@@ -1066,7 +1204,7 @@
     try {
       const res = await fsSetDoc("live_arena/current", patch, { updateTime: expectedDoc._updateTime });
       if (res && res.doc) {
-        remoteArena = res.doc;
+        remoteArena = pickNewerRemoteArena(remoteArena, res.doc);
         if (broadcast) broadcast.postMessage({ type: "ARENA_UPDATE", arena: remoteArena });
 
         const realPlayers = (players || []).filter((p) => !p.isBot);
@@ -1094,7 +1232,7 @@
     const settings = getSettings();
     const nextRound = (expectedDoc.roundNumber || 1) + 1;
     const { crashPoint, seedHash } = generateSharedCrashOutcome(nextRound, settings);
-    const now = Date.now();
+    const now = serverNowMs();
     const patch = {
       roundNumber: nextRound,
       phase: "WAITING",
@@ -1107,7 +1245,7 @@
     try {
       const res = await fsSetDoc("live_arena/current", patch, { updateTime: expectedDoc._updateTime });
       if (res && res.doc) {
-        remoteArena = res.doc;
+        remoteArena = pickNewerRemoteArena(remoteArena, res.doc);
         if (broadcast) broadcast.postMessage({ type: "ARENA_UPDATE", arena: remoteArena });
       }
     } catch (_) {}
@@ -1704,12 +1842,12 @@
 
     function driveRemoteArena(remote, nowPerf) {
       const phaseKey = `${remote.roundNumber}:${remote.phase}`;
+      const sNow = serverNowMs();
       if (lastPhaseKey !== phaseKey) {
-        const isFirst = lastPhaseKey === null;
         lastPhaseKey = phaseKey;
-        const diffMs = Date.now() - (remote.phaseStartedAtMs || Date.now());
-        if (isFirst && diffMs >= 0 && diffMs <= 60000) {
-          localPhaseStartPerf = nowPerf - diffMs;
+        const diffMs = sNow - (remote.phaseStartedAtMs || sNow);
+        if (diffMs >= -2000 && diffMs <= 120000) {
+          localPhaseStartPerf = nowPerf - Math.max(0, diffMs);
         } else {
           localPhaseStartPerf = nowPerf;
         }
@@ -1821,6 +1959,10 @@
 
       if (remoteArena) {
         driveRemoteArena(remoteArena, now);
+      } else if (cloudReachable && Date.now() < startupGraceUntil) {
+        arena.phase = "WAITING";
+        arena.currentMultiplier = 1.0;
+        arena.countdownSeconds = Math.min(WAITING_DURATION_SEC, Math.max(0, (startupGraceUntil - Date.now()) / 1000));
       } else {
         driveFallbackArena();
       }
@@ -2123,6 +2265,7 @@
 
   async function handleWalletSubmit(e) {
     e.preventDefault();
+    if (walletSubmitInFlight) return;
     const user = getCurrentUser();
     if (!user) return;
     const amount = Number(document.getElementById("wallet-amount").value);
@@ -2166,22 +2309,51 @@
       updatedAt: now,
     };
 
-    const txs = getTransactions();
-    txs.unshift(tx);
-    saveTransactions(txs);
-    try {
-      await fsSetDoc(`wallet_transactions/${tx.id}`, tx);
-    } catch (_) {}
+    const submitBtn = document.getElementById("wallet-submit-btn");
+    const prevBtnText = submitBtn.textContent;
+    walletSubmitInFlight = true;
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Submitting...";
 
-    document.getElementById("wallet-trx").value = "";
-    document.getElementById("wallet-note").value = "";
-    showToast(
-      walletTab === "DEPOSIT"
-        ? `Deposit request via ${selectedChannel} (TrxID: ${trxId}) submitted.`
-        : `Withdrawal request to ${selectedChannel} submitted.`,
-      "success"
-    );
-    renderWalletScreen();
+    let cloudSaved = false;
+    let lastErr = null;
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await fsSetDoc(`wallet_transactions/${tx.id}`, tx, {}, 12000);
+          cloudSaved = true;
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (!cloudSaved) {
+        const msg =
+          lastErr && lastErr.message === "PERMISSION_DENIED"
+            ? "Firestore permission denied. Contact Admin."
+            : "Slow or unstable internet: request could not reach Admin. Please try again.";
+        showToast(msg, "error");
+        return;
+      }
+
+      const txs = getTransactions().filter((t) => String(t.id) !== String(tx.id));
+      txs.unshift(tx);
+      saveTransactions(txs);
+
+      document.getElementById("wallet-trx").value = "";
+      document.getElementById("wallet-note").value = "";
+      showToast(
+        walletTab === "DEPOSIT"
+          ? `Deposit request via ${selectedChannel} (TrxID: ${trxId}) submitted.`
+          : `Withdrawal request to ${selectedChannel} submitted.`,
+        "success"
+      );
+      renderWalletScreen();
+    } finally {
+      walletSubmitInFlight = false;
+      submitBtn.disabled = false;
+      submitBtn.textContent = prevBtnText;
+    }
   }
 
   // --- Profile & History Screen ---
@@ -2293,24 +2465,47 @@
   }
 
   // --- Admin Panel ---
-  async function syncAndRenderAdminPanel() {
+  async function fetchAdminTransactionsOrdered() {
     try {
-      const [users, txs, bets, rounds] = await Promise.all([
-        fsListCollection("users", 200),
-        fsListCollection("wallet_transactions", 200),
-        fsListCollection("bets", 200),
-        fsListCollection("rounds", 120),
-      ]);
-      saveUsers(users);
-      saveTransactions(txs.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)));
-      saveBets(bets.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)));
-      saveRounds(rounds.sort((a, b) => (b.roundNumber || 0) - (a.roundNumber || 0)));
-      await syncSettingsFromCloud();
-    } catch (_) {}
-    renderAdminPanel();
+      return await fsListCollectionOrdered("wallet_transactions", "createdAt", 250, 9000);
+    } catch (_) {
+      return await fsListCollection("wallet_transactions", 300, 9000);
+    }
   }
 
-  function renderAdminPanel() {
+  async function syncAndRenderAdminPanel(options = {}) {
+    if (adminPollInFlight) return;
+    adminPollInFlight = true;
+    const isBackground = Boolean(options.background);
+    try {
+      const [usersRes, txsRes, betsRes, roundsRes] = await Promise.allSettled([
+        fsListCollection("users", 250, 9000),
+        fetchAdminTransactionsOrdered(),
+        fsListCollection("bets", 250, 9000),
+        fsListCollection("rounds", 120, 9000),
+      ]);
+      if (usersRes.status === "fulfilled" && usersRes.value) {
+        saveUsers(usersRes.value);
+      }
+      if (txsRes.status === "fulfilled" && txsRes.value) {
+        const sortedTxs = [...txsRes.value].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        saveTransactions(sortedTxs);
+      }
+      if (betsRes.status === "fulfilled" && betsRes.value) {
+        saveBets([...betsRes.value].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)));
+      }
+      if (roundsRes.status === "fulfilled" && roundsRes.value) {
+        saveRounds([...roundsRes.value].sort((a, b) => (b.roundNumber || 0) - (a.roundNumber || 0)));
+      }
+      await syncSettingsFromCloud();
+    } catch (_) {
+    } finally {
+      adminPollInFlight = false;
+    }
+    renderAdminPanel({ preserveFocusedInputs: isBackground });
+  }
+
+  function renderAdminPanel(options = {}) {
     const users = getUsers();
     const txs = getTransactions();
     const bets = getBets();
@@ -2321,9 +2516,19 @@
     document.getElementById("admin-subtitle").textContent = `${pendingTx.length} pending requests • ${bets.length} bets recorded`;
     document.querySelectorAll("#admin-tabs .filter-chip").forEach((chip) => {
       chip.classList.toggle("active", chip.dataset.adminTab === adminTab);
+      if (chip.dataset.adminTab === "requests") {
+        chip.textContent = pendingTx.length > 0 ? `Requests (${pendingTx.length})` : "Requests";
+      }
     });
 
     const body = document.getElementById("admin-panel-body");
+    if (
+      options.preserveFocusedInputs &&
+      (adminTab === "settings" ||
+        (adminTab === "users" && document.activeElement && body.contains(document.activeElement)))
+    ) {
+      return;
+    }
 
     if (adminTab === "dashboard") {
       const activeUsers = users.filter((u) => u.accountStatus === "ACTIVE").length;
@@ -2430,10 +2635,10 @@
               .join("");
 
       body.querySelectorAll("[data-tx-approve]").forEach((btn) => {
-        btn.addEventListener("click", () => processAdminTx(Number(btn.dataset.txApprove), true));
+        btn.addEventListener("click", () => processAdminTx(btn.dataset.txApprove, true));
       });
       body.querySelectorAll("[data-tx-reject]").forEach((btn) => {
-        btn.addEventListener("click", () => processAdminTx(Number(btn.dataset.txReject), false));
+        btn.addEventListener("click", () => processAdminTx(btn.dataset.txReject, false));
       });
     } else if (adminTab === "users") {
       body.innerHTML =
@@ -2606,7 +2811,7 @@
 
   async function processAdminTx(txId, approve) {
     const txs = getTransactions();
-    const tx = txs.find((t) => t.id === txId);
+    const tx = txs.find((t) => String(t.id) === String(txId) || String(t._docId || "") === String(txId));
     if (!tx || tx.status !== "PENDING") {
       showToast("Transaction is already processed.", "error");
       return;
@@ -2822,9 +3027,27 @@
       chip.addEventListener("click", () => {
         adminTab = chip.dataset.adminTab;
         renderAdminPanel();
+        if (adminTab !== "settings") {
+          syncAndRenderAdminPanel({ background: true });
+        }
       });
     });
+    const adminRefreshBtn = document.getElementById("admin-refresh-btn");
+    if (adminRefreshBtn) {
+      adminRefreshBtn.addEventListener("click", async () => {
+        adminRefreshBtn.disabled = true;
+        adminRefreshBtn.textContent = "Syncing...";
+        try {
+          await syncAndRenderAdminPanel();
+          showToast("Synced latest requests, users, and bets.", "success");
+        } finally {
+          adminRefreshBtn.disabled = false;
+          adminRefreshBtn.textContent = "Refresh";
+        }
+      });
+    }
     document.getElementById("admin-logout-btn").addEventListener("click", () => {
+      stopAdminPolling();
       setSession({ type: "logged_out" });
       renderAppRoot();
     });

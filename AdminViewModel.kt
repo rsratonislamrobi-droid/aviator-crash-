@@ -12,12 +12,17 @@ import com.example.data.UserProfile
 import com.example.data.WalletTransaction
 import com.example.data.sha256Hex
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 class AdminViewModel(
@@ -27,6 +32,14 @@ class AdminViewModel(
     private val _feedback = MutableStateFlow<String?>(null)
     val feedback: StateFlow<String?> = _feedback.asStateFlow()
 
+    private val _isRefreshing = MutableStateFlow(false)
+    val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
+
+    private val _polledUsers = MutableStateFlow<List<UserProfile>>(emptyList())
+    private val _polledTransactions = MutableStateFlow<List<WalletTransaction>>(emptyList())
+    private val _polledRounds = MutableStateFlow<List<GameRound>>(emptyList())
+    private val _polledBets = MutableStateFlow<List<BetRecord>>(emptyList())
+
     val gameSettings: StateFlow<GameSettings> = repository.observeGameSettings()
         .catch { error ->
             if (error is CancellationException) throw error
@@ -35,28 +48,142 @@ class AdminViewModel(
         }
         .stateIn(
             scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(5000L),
+            started = SharingStarted.Eagerly,
             initialValue = GameSettings(),
         )
 
-    val allUsers: StateFlow<List<UserProfile>> = repository.observeAllUsers()
-        .catch { error -> handleStreamError(error, "users") }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+    val allUsers: StateFlow<List<UserProfile>> = combine(
+        repository.observeAllUsers().catch { error ->
+            handleStreamError(error, "users")
+            emit(emptyList())
+        },
+        _polledUsers,
+    ) { streamed, polled ->
+        when {
+            streamed.isEmpty() -> polled
+            polled.isEmpty() -> streamed
+            else -> {
+                val map = LinkedHashMap<String, UserProfile>()
+                polled.forEach { map[it.userId] = it }
+                streamed.forEach { u ->
+                    val existing = map[u.userId]
+                    if (existing == null || u.updatedAt >= existing.updatedAt) {
+                        map[u.userId] = u
+                    }
+                }
+                map.values.sortedByDescending { it.lastActiveAt }
+            }
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    val allTransactions: StateFlow<List<WalletTransaction>> = repository.observeAllTransactions()
-        .catch { error -> handleStreamError(error, "wallet_transactions") }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+    val allTransactions: StateFlow<List<WalletTransaction>> = combine(
+        repository.observeAllTransactions().catch { error ->
+            handleStreamError(error, "wallet_transactions")
+            emit(emptyList())
+        },
+        _polledTransactions,
+    ) { streamed, polled ->
+        when {
+            streamed.isEmpty() -> polled
+            polled.isEmpty() -> streamed
+            else -> {
+                val map = LinkedHashMap<String, WalletTransaction>()
+                polled.forEach { tx -> map["${tx.id}_${tx.userId}_${tx.createdAt}"] = tx }
+                streamed.forEach { tx ->
+                    val key = "${tx.id}_${tx.userId}_${tx.createdAt}"
+                    val existing = map[key]
+                    if (existing == null || tx.updatedAt >= existing.updatedAt) {
+                        map[key] = tx
+                    }
+                }
+                map.values.sortedByDescending { it.createdAt }.take(250)
+            }
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    val allRounds: StateFlow<List<GameRound>> = repository.observeAllRounds()
-        .catch { error -> handleStreamError(error, "rounds") }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+    val allRounds: StateFlow<List<GameRound>> = combine(
+        repository.observeAllRounds().catch { error ->
+            handleStreamError(error, "rounds")
+            emit(emptyList())
+        },
+        _polledRounds,
+    ) { streamed, polled ->
+        if (polled.size > streamed.size) polled else streamed
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    val allBets: StateFlow<List<BetRecord>> = repository.observeAllBets()
-        .catch { error -> handleStreamError(error, "bets") }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+    val allBets: StateFlow<List<BetRecord>> = combine(
+        repository.observeAllBets().catch { error ->
+            handleStreamError(error, "bets")
+            emit(emptyList())
+        },
+        _polledBets,
+    ) { streamed, polled ->
+        if (polled.size > streamed.size) polled else streamed
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    init {
+        if (repository.isCloudSyncEnabled) {
+            refreshAllData(showMessage = false)
+            viewModelScope.launch {
+                while (isActive) {
+                    delay(4500L)
+                    refreshAllDataSilent()
+                }
+            }
+        }
+    }
 
     fun clearFeedback() {
         _feedback.value = null
+    }
+
+    fun refreshAllData(showMessage: Boolean = true) {
+        if (!repository.isCloudSyncEnabled) {
+            if (showMessage) _feedback.value = "Synced local admin data."
+            return
+        }
+        viewModelScope.launch {
+            _isRefreshing.value = true
+            try {
+                val ok = refreshAllDataSilent()
+                if (showMessage) {
+                    _feedback.value = if (ok) {
+                        "Synced latest requests, users, and bets."
+                    } else {
+                        "Network slow — showing cached data. Tap refresh to retry."
+                    }
+                }
+            } finally {
+                _isRefreshing.value = false
+            }
+        }
+    }
+
+    private suspend fun refreshAllDataSilent(): Boolean {
+        return try {
+            coroutineScope {
+                val usersDef = async { repository.fetchAllUsersOnce() }
+                val txsDef = async { repository.fetchAllTransactionsOnce() }
+                val roundsDef = async { repository.fetchAllRoundsOnce() }
+                val betsDef = async { repository.fetchAllBetsOnce() }
+
+                val users = usersDef.await()
+                val txs = txsDef.await()
+                val rounds = roundsDef.await()
+                val bets = betsDef.await()
+
+                if (users != null) _polledUsers.value = users
+                if (txs != null) _polledTransactions.value = txs
+                if (rounds != null) _polledRounds.value = rounds
+                if (bets != null) _polledBets.value = bets
+                txs != null || users != null
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "refreshAllDataSilent failed", e)
+            false
+        }
     }
 
     fun adjustUserBalance(user: UserProfile, deltaText: String, isCredit: Boolean, note: String) {
@@ -69,7 +196,10 @@ class AdminViewModel(
         viewModelScope.launch {
             val result = repository.adminAdjustUserBalance(user, delta, note)
             _feedback.value = result.fold(
-                onSuccess = { "Updated ${user.displayName}'s balance." },
+                onSuccess = {
+                    refreshAllData(showMessage = false)
+                    "Updated ${user.displayName}'s balance."
+                },
                 onFailure = { it.localizedMessage ?: "Failed to update balance" },
             )
         }
@@ -80,7 +210,10 @@ class AdminViewModel(
         viewModelScope.launch {
             val result = repository.adminToggleUserStatus(user, next)
             _feedback.value = result.fold(
-                onSuccess = { "${user.displayName} is now ${next.name}." },
+                onSuccess = {
+                    refreshAllData(showMessage = false)
+                    "${user.displayName} is now ${next.name}."
+                },
                 onFailure = { it.localizedMessage ?: "Failed to update user status" },
             )
         }
@@ -91,6 +224,7 @@ class AdminViewModel(
             val result = repository.adminProcessTransaction(tx, approve, note)
             _feedback.value = result.fold(
                 onSuccess = {
+                    refreshAllData(showMessage = false)
                     if (approve) "Transaction approved and balance updated." else "Transaction rejected."
                 },
                 onFailure = { it.localizedMessage ?: "Failed to process transaction" },

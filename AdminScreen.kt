@@ -23,14 +23,17 @@ import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -136,15 +139,25 @@ private fun AdminDashboardContent(
     val rounds by viewModel.allRounds.collectAsStateWithLifecycle()
     val bets by viewModel.allBets.collectAsStateWithLifecycle()
     val settings by viewModel.gameSettings.collectAsStateWithLifecycle()
+    val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
 
     val sections = listOf("Dashboard", "Bets", "Requests", "Users", "Rounds", "Settings")
     var selectedSection by remember { mutableIntStateOf(0) }
     var betFilter by remember { mutableStateOf("ALL") }
+    var txFilter by remember { mutableStateOf("ALL") }
     var balanceEditTarget by remember { mutableStateOf<UserProfile?>(null) }
 
     val usersById = remember(users) { users.associateBy { it.userId } }
     val pendingTx = remember(transactions) {
         transactions.filter { it.parsedStatus == WalletTxStatus.PENDING }
+    }
+    val filteredTx = remember(transactions, txFilter) {
+        when (txFilter) {
+            "PENDING" -> transactions.filter { it.parsedStatus == WalletTxStatus.PENDING }
+            "APPROVED" -> transactions.filter { it.parsedStatus == WalletTxStatus.APPROVED }
+            "REJECTED" -> transactions.filter { it.parsedStatus == WalletTxStatus.REJECTED }
+            else -> transactions
+        }
     }
     val filteredBets = remember(bets, betFilter) {
         when (betFilter) {
@@ -165,7 +178,7 @@ private fun AdminDashboardContent(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = stringResource(R.string.admin_panel_title),
                         style = MaterialTheme.typography.headlineMedium,
@@ -177,21 +190,47 @@ private fun AdminDashboardContent(
                         color = if (pendingTx.isNotEmpty()) WarningAmber else AviatorGreen,
                     )
                 }
-                OutlinedButton(
-                    onClick = onLogout,
-                    border = BorderStroke(1.dp, AviatorRed.copy(alpha = 0.7f)),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AviatorRed),
-                    modifier = Modifier
-                        .height(48.dp)
-                        .testTag("admin_logout_button"),
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Logout,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text("Logout")
+                    IconButton(
+                        onClick = { viewModel.refreshAllData(showMessage = true) },
+                        enabled = !isRefreshing,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("admin_refresh_button"),
+                    ) {
+                        if (isRefreshing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                color = AviatorGreen,
+                                strokeWidth = 2.dp,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Refresh Admin Data",
+                                tint = AviatorGreen,
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onLogout,
+                        border = BorderStroke(1.dp, AviatorRed.copy(alpha = 0.7f)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AviatorRed),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("admin_logout_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Logout,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Logout")
+                    }
                 }
             }
         }
@@ -199,10 +238,20 @@ private fun AdminDashboardContent(
         item {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(sections.indices.toList()) { idx ->
+                    val labelText = if (idx == 2 && pendingTx.isNotEmpty()) {
+                        "Requests (${pendingTx.size})"
+                    } else {
+                        sections[idx]
+                    }
                     FilterChip(
                         selected = selectedSection == idx,
-                        onClick = { selectedSection = idx },
-                        label = { Text(sections[idx]) },
+                        onClick = {
+                            selectedSection = idx
+                            if (idx in listOf(0, 1, 2, 3, 4)) {
+                                viewModel.refreshAllData(showMessage = false)
+                            }
+                        },
+                        label = { Text(labelText) },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = AviatorRed,
                             selectedLabelColor = TextPrimary,
@@ -491,12 +540,52 @@ private fun AdminDashboardContent(
 
             2 -> {
                 // Deposit & Withdrawal Management
-                if (transactions.isEmpty()) {
+                item {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(
+                            listOf(
+                                "ALL" to "All (${transactions.size})",
+                                "PENDING" to "Pending (${pendingTx.size})",
+                                "APPROVED" to "Approved",
+                                "REJECTED" to "Rejected",
+                            )
+                        ) { (key, label) ->
+                            FilterChip(
+                                selected = txFilter == key,
+                                onClick = { txFilter = key },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AviatorRed.copy(alpha = 0.25f),
+                                    selectedLabelColor = TextPrimary,
+                                    labelColor = TextSecondary,
+                                ),
+                            )
+                        }
+                    }
+                }
+                if (filteredTx.isEmpty()) {
                     item {
-                        AdminEmptyCard("No deposit or withdrawal requests found.")
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            AdminEmptyCard(
+                                if (transactions.isEmpty()) {
+                                    "No deposit or withdrawal requests found."
+                                } else {
+                                    "No ${txFilter.lowercase()} requests."
+                                }
+                            )
+                            OutlinedButton(
+                                onClick = { viewModel.refreshAllData(showMessage = true) },
+                                border = BorderStroke(1.dp, AviatorGreen),
+                                modifier = Modifier.fillMaxWidth().height(48.dp),
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = null, tint = AviatorGreen, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Refresh Requests", color = AviatorGreen)
+                            }
+                        }
                     }
                 } else {
-                    items(transactions, key = { it.id }) { tx ->
+                    items(filteredTx, key = { "tx_${it.id}_${it.createdAt}_${it.userId}" }) { tx ->
                         AdminTransactionRow(
                             tx = tx,
                             onApprove = { viewModel.processTransaction(tx, approve = true, note = "Approved by Admin") },
