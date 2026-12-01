@@ -19,8 +19,10 @@
     maxBet: 50000,
     houseEdgePercent: 5.0,
     maxMultiplier: 250.0,
-    demoStartingBalance: 10000,
+    demoStartingBalance: 0,
+    zeroDefaultStartingBalance: 0,
     maintenanceMode: false,
+    liveMaintenanceEnabled: false,
     adminPinHash: "",
     bkashNumber: "01700000000",
     nagadNumber: "01800000000",
@@ -43,6 +45,7 @@
     "minBet",
     "maxBet",
     "demoStartingBalance",
+    "zeroDefaultStartingBalance",
     "hourly100xCount",
     "updatedAt",
     "createdAt",
@@ -366,11 +369,21 @@
   }
 
   function getSettings() {
-    return { ...DEFAULT_SETTINGS, ...readJson(STORAGE_KEYS.SETTINGS, {}) };
+    const stored = readJson(STORAGE_KEYS.SETTINGS, {});
+    const merged = { ...DEFAULT_SETTINGS, ...stored };
+    merged.maintenanceMode = false;
+    merged.liveMaintenanceEnabled = false;
+    merged.demoStartingBalance = 0;
+    merged.zeroDefaultStartingBalance = 0;
+    return merged;
   }
 
   function saveSettings(next) {
     const merged = { ...getSettings(), ...next, updatedAt: Date.now() };
+    merged.maintenanceMode = false;
+    merged.liveMaintenanceEnabled = false;
+    merged.demoStartingBalance = 0;
+    merged.zeroDefaultStartingBalance = 0;
     writeJson(STORAGE_KEYS.SETTINGS, merged);
     return merged;
   }
@@ -538,17 +551,6 @@
   }
 
   // --- Shared Cloud Polling & Sync ---
-  function extractMaintFlag(doc, fallback = false) {
-    if (!doc) return fallback;
-    if (doc.maintenanceMode !== undefined && doc.maintenanceMode !== null) {
-      return Boolean(doc.maintenanceMode);
-    }
-    if (doc.maintenance_mode !== undefined && doc.maintenance_mode !== null) {
-      return Boolean(doc.maintenance_mode);
-    }
-    return fallback;
-  }
-
   async function syncSettingsFromCloud() {
     try {
       let docs = [];
@@ -566,18 +568,45 @@
         docs.find((d) => String(d._docId || "").trim().toLowerCase() === "aviator crash") ||
         docs.find((d) => d !== configDoc);
 
-      let resolved = null;
-      if (configDoc && altDoc) {
-        const cfgMaint = extractMaintFlag(configDoc, false);
-        const altMaint = extractMaintFlag(altDoc, cfgMaint);
-        resolved = { ...configDoc, maintenanceMode: cfgMaint && !altMaint ? false : cfgMaint };
-      } else if (configDoc) {
-        resolved = { ...configDoc, maintenanceMode: extractMaintFlag(configDoc, false) };
-      } else if (altDoc) {
-        resolved = { ...altDoc, maintenanceMode: extractMaintFlag(altDoc, false) };
-      }
-      if (resolved) {
-        saveSettings(resolved);
+      docs.forEach((doc) => {
+        if (
+          doc &&
+          doc._docId &&
+          (doc.maintenanceMode || doc.maintenance_mode || doc.liveMaintenanceEnabled || Number(doc.demoStartingBalance) > 0)
+        ) {
+          fsSetDoc(
+            `game_settings/${encodeURIComponent(doc._docId)}`,
+            {
+              maintenanceMode: false,
+              maintenance_mode: false,
+              liveMaintenanceEnabled: false,
+              demoStartingBalance: 0,
+              zeroDefaultStartingBalance: 0,
+              updatedAt: Date.now(),
+            },
+            {
+              mergeFields: [
+                "maintenanceMode",
+                "maintenance_mode",
+                "liveMaintenanceEnabled",
+                "demoStartingBalance",
+                "zeroDefaultStartingBalance",
+                "updatedAt",
+              ],
+            }
+          ).catch(() => {});
+        }
+      });
+
+      const baseDoc = configDoc || altDoc;
+      if (baseDoc) {
+        saveSettings({
+          ...baseDoc,
+          maintenanceMode: false,
+          liveMaintenanceEnabled: false,
+          demoStartingBalance: 0,
+          zeroDefaultStartingBalance: 0,
+        });
       }
     } catch (_) {}
   }
@@ -874,14 +903,13 @@
         errorBox.classList.remove("hidden");
         return;
       }
-      const settings = getSettings();
       const now = Date.now();
       const newUser = {
         userId: randomId("usr"),
         displayName: safeName,
         phoneNumber: phone,
         passwordHash: pinHash,
-        virtualBalance: Math.max(100, Math.min(10000000, Number(settings.demoStartingBalance) || 10000)),
+        virtualBalance: 0,
         totalBetsCount: 0,
         totalWinsCount: 0,
         totalWagered: 0,
@@ -1108,9 +1136,9 @@
     const rng = mulberry32(seedInt);
 
     const betPool = [
-      100, 120, 150, 200, 250, 300, 340, 450, 500, 680,
-      750, 1000, 1150, 1500, 2000, 2300, 3500, 4200, 5000,
-      7500, 8700, 10000, 15000, 20000, 25000, 35000, 50000,
+      50, 80, 100, 100, 120, 150, 200, 200, 250, 300,
+      350, 450, 500, 500, 680, 750, 1000, 1200, 1500,
+      2000, 2500, 3500, 5000, 7500, 10000,
     ];
     const baseNames = [
       "Rafi_77", "SakibBD", "Nadia_X", "Tanvir99", "MehediPro",
@@ -1127,7 +1155,7 @@
 
     const list = [];
     for (let idx = 0; idx < BOT_PLAYER_COUNT; idx++) {
-      const bet = betPool[Math.min(betPool.length - 1, Math.floor(rng() * betPool.length))];
+      const bet = Math.min(10000, Math.max(50, betPool[Math.min(betPool.length - 1, Math.floor(rng() * betPool.length))]));
       let rawTarget;
       if (idx < 105) rawTarget = 1.12 + rng() * 3.38;
       else if (idx < 160) rawTarget = 4.5 + rng() * 20.5;
@@ -1276,17 +1304,13 @@
       return;
     }
     const settings = getSettings();
-    if (settings.maintenanceMode) {
-      showToast("Game is currently in maintenance mode.", "error");
-      return;
-    }
     const slot = arena.slots[slotIndex];
     if (slot.betAmount < settings.minBet || slot.betAmount > settings.maxBet) {
       showToast(`Bet must be between ${formatCredits(settings.minBet)} and ${formatCredits(settings.maxBet)}`, "error");
       return;
     }
-    if (user.virtualBalance < slot.betAmount) {
-      showToast("Insufficient balance. Please deposit in Wallet.", "error");
+    if (user.virtualBalance <= 0 || user.virtualBalance < slot.betAmount) {
+      showToast("Insufficient balance. Submit a Deposit request with TrxID in Wallet or contact Admin.", "error");
       return;
     }
 
@@ -1336,6 +1360,7 @@
     const user = getCurrentUser();
     if (slot.status !== "QUEUED_NEXT_ROUND" || !user) return;
     const queuedRound = slot.queuedForRoundNumber > 0 ? slot.queuedForRoundNumber : arena.roundNumber;
+    if (arena.phase === "FLYING" && queuedRound <= arena.roundNumber) return;
     const betId = `${queuedRound}_${user.userId}_${slotIndex}`;
 
     const updatedUser = updateCurrentUser((u) => ({
@@ -1473,7 +1498,10 @@
     const slot = arena.slots[slotIndex];
     if (slot.status === "IDLE" || slot.status === "CASHED_OUT" || slot.status === "LOST") {
       placeBetInSlot(slotIndex);
-    } else if (slot.status === "QUEUED_NEXT_ROUND" && (arena.phase === "WAITING" || arena.phase === "CRASHED")) {
+    } else if (
+      slot.status === "QUEUED_NEXT_ROUND" &&
+      (arena.phase !== "FLYING" || slot.queuedForRoundNumber > arena.roundNumber)
+    ) {
       cancelQueuedBet(slotIndex);
     } else if (slot.status === "ACTIVE_IN_FLIGHT" && arena.phase === "FLYING") {
       cashOutSlot(slotIndex);
@@ -1949,8 +1977,9 @@
       if (slot.status === "QUEUED_NEXT_ROUND") {
         btn.classList.add("btn-red");
         label.textContent = "CANCEL";
-        sub.textContent = formatCredits(slot.betAmount);
-        btn.disabled = arena.phase === "FLYING";
+        const isQueuedNext = arena.phase === "FLYING" && slot.queuedForRoundNumber > arena.roundNumber;
+        sub.textContent = isQueuedNext ? `${formatCredits(slot.betAmount)} • Next` : formatCredits(slot.betAmount);
+        btn.disabled = arena.phase === "FLYING" && slot.queuedForRoundNumber <= arena.roundNumber;
       } else if (slot.status === "ACTIVE_IN_FLIGHT") {
         if (arena.phase === "FLYING") {
           btn.classList.add("btn-gold");
@@ -2432,6 +2461,10 @@
                     ${u.accountStatus === "ACTIVE" ? "Suspend" : "Activate"}
                   </button>
                 </div>
+                <div class="admin-actions-row" style="margin-top: 8px;">
+                  <input type="number" class="bet-amount-input mono" data-custom-amt-for="${escapeHtml(u.userId)}" placeholder="Custom ৳" min="1" max="10000000" style="flex: 1; min-width: 110px;" />
+                  <button type="button" class="btn btn-green" data-custom-credit="${escapeHtml(u.userId)}">Credit</button>
+                </div>
               </div>`
               )
               .join("");
@@ -2441,6 +2474,18 @@
       });
       body.querySelectorAll("[data-debit]").forEach((btn) => {
         btn.addEventListener("click", () => adjustUserBalance(btn.dataset.debit, -1000));
+      });
+      body.querySelectorAll("[data-custom-credit]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const uid = btn.dataset.customCredit;
+          const inp = body.querySelector(`[data-custom-amt-for="${uid}"]`);
+          const amt = Math.round(Number(inp ? inp.value : 0));
+          if (!Number.isFinite(amt) || amt <= 0) {
+            showToast("Enter a valid positive credit amount.", "error");
+            return;
+          }
+          adjustUserBalance(uid, amt);
+        });
       });
       body.querySelectorAll("[data-toggle-status]").forEach((btn) => {
         btn.addEventListener("click", () => toggleUserStatus(btn.dataset.toggleStatus));
@@ -2489,10 +2534,6 @@
             <input id="set-max-mult" type="number" step="1" value="${settings.maxMultiplier}" min="5" max="10000" />
           </div>
           <div class="field-group">
-            <label for="set-start-bal">Starting Balance (৳)</label>
-            <input id="set-start-bal" type="number" value="${settings.demoStartingBalance}" min="100" max="10000000" />
-          </div>
-          <div class="field-group">
             <label for="set-bkash">Admin bKash Number</label>
             <input id="set-bkash" type="text" value="${escapeHtml(settings.bkashNumber)}" maxlength="16" />
           </div>
@@ -2500,10 +2541,6 @@
             <label for="set-nagad">Admin Nagad Number</label>
             <input id="set-nagad" type="text" value="${escapeHtml(settings.nagadNumber)}" maxlength="16" />
           </div>
-          <label class="switch-label">
-            <input id="set-maintenance" type="checkbox" ${settings.maintenanceMode ? "checked" : ""} />
-            <span>Maintenance Mode (Pause new bets)</span>
-          </label>
           <div class="field-group">
             <label for="set-admin-pass">New Admin Password (optional)</label>
             <input id="set-admin-pass" type="password" placeholder="Leave blank to keep current" />
@@ -2517,11 +2554,9 @@
         const minBet = Math.max(10, Math.min(100000, Number(document.getElementById("set-min-bet").value) || 10));
         const maxBet = Math.max(minBet, Math.min(10000000, Number(document.getElementById("set-max-bet").value) || 50000));
         const houseEdgePercent = Math.max(1, Math.min(50, Number(document.getElementById("set-edge").value) || 5));
-        const maxMultiplier = Math.max(5, Math.min(10000, Number(document.getElementById("set-max-mult").value) || 100));
-        const demoStartingBalance = Math.max(100, Math.min(10000000, Number(document.getElementById("set-start-bal").value) || 10000));
+        const maxMultiplier = Math.max(5, Math.min(10000, Number(document.getElementById("set-max-mult").value) || 250));
         const bkashNumber = normalizePhoneNumber(document.getElementById("set-bkash").value).slice(0, 16);
         const nagadNumber = normalizePhoneNumber(document.getElementById("set-nagad").value).slice(0, 16);
-        const maintenanceMode = document.getElementById("set-maintenance").checked;
         const newPass = document.getElementById("set-admin-pass").value.trim();
 
         if (bkashNumber && (bkashNumber.length < 6 || bkashNumber.length > 16)) {
@@ -2546,17 +2581,20 @@
           maxBet,
           houseEdgePercent,
           maxMultiplier,
-          demoStartingBalance,
+          demoStartingBalance: 0,
+          zeroDefaultStartingBalance: 0,
           bkashNumber,
           nagadNumber,
-          maintenanceMode,
+          maintenanceMode: false,
+          liveMaintenanceEnabled: false,
           adminPinHash: nextAdminHash,
         });
         try {
           await fsSetDoc("game_settings/config", saved);
           await fsSetDoc(`game_settings/${encodeURIComponent("Aviator Crash")}`, {
-            maintenanceMode,
-            maintenance_mode: maintenanceMode,
+            liveMaintenanceEnabled: false,
+            maintenanceMode: false,
+            maintenance_mode: false,
             updatedAt: saved.updatedAt,
           });
         } catch (_) {}

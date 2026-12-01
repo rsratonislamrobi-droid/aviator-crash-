@@ -1199,6 +1199,33 @@ class AviatorRepository(
     }
 
     private fun resolveSettingsFromDocs(docs: List<DocumentSnapshot>): GameSettings? {
+        val fs = firestore
+        if (fs != null) {
+            docs.forEach { doc ->
+                val hasMaint = doc.boolVal("maintenanceMode", "maintenance_mode", "liveMaintenanceEnabled", default = false)
+                val hasStartBal = doc.longVal("demoStartingBalance", 0L) != 0L || doc.longVal("zeroDefaultStartingBalance", 0L) != 0L
+                if (hasMaint || hasStartBal) {
+                    syncScope.launch {
+                        try {
+                            fs.collection(COL_SETTINGS)
+                                .document(doc.id)
+                                .set(
+                                    mapOf(
+                                        "maintenanceMode" to false,
+                                        "maintenance_mode" to false,
+                                        "liveMaintenanceEnabled" to false,
+                                        "demoStartingBalance" to 0L,
+                                        "zeroDefaultStartingBalance" to 0L,
+                                        "updatedAt" to System.currentTimeMillis(),
+                                    ),
+                                    SetOptions.merge(),
+                                )
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            }
+        }
         val configDoc = docs.firstOrNull { it.id.trim().equals(DOC_CONFIG, ignoreCase = true) }
         val altDoc = docs.firstOrNull { it.id.trim().equals(DOC_ALT_CONFIG, ignoreCase = true) }
             ?: docs.firstOrNull { it.id != configDoc?.id }
