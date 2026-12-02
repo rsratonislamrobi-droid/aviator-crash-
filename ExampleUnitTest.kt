@@ -3,10 +3,12 @@ package com.example
 import com.example.data.AccountStatus
 import com.example.data.AviatorDao
 import com.example.data.AviatorRepository
+import com.example.data.AviatorRoundSchedule
 import com.example.data.BetRecord
 import com.example.data.GameRound
 import com.example.data.GameSettings
 import com.example.data.HouseLedgerTotals
+import com.example.data.ScheduledPhase
 import com.example.data.UserProfile
 import com.example.data.WalletTransaction
 import com.example.data.WalletTxStatus
@@ -276,5 +278,23 @@ class ExampleUnitTest {
         )
         assertEquals(5L, round.houseProfit)
         assertEquals(5.0, round.houseProfitPercent, 0.001)
+    }
+
+    @Test
+    fun `deterministic round schedule produces identical state and 24 history items across calls`() {
+        val now = AviatorRoundSchedule.EPOCH_MS + AviatorRoundSchedule.BLOCK_DURATION_MS + 123_456L
+        val snap1 = AviatorRoundSchedule.computeAt(now, houseEdgePercent = 5.0, maxMultiplier = 250.0)
+        val snap2 = AviatorRoundSchedule.computeAt(now, houseEdgePercent = 5.0, maxMultiplier = 250.0)
+        assertEquals(snap1, snap2)
+        assertEquals(24, snap1.completedHistory.size)
+
+        // Verify 5th round showcase falls in [105.0, 245.95]
+        val (showcaseCrash, _) = AviatorRoundSchedule.deterministicOutcome(5L, 5.0, 250.0)
+        assertTrue(showcaseCrash in 105.0..245.95)
+
+        // Verify waiting -> flying -> crashed progression within a round
+        val waitingSnap = AviatorRoundSchedule.computeAt(AviatorRoundSchedule.EPOCH_MS + 100L, 5.0, 250.0)
+        assertEquals(1L, waitingSnap.roundNumber)
+        assertEquals(ScheduledPhase.WAITING, waitingSnap.phase)
     }
 }

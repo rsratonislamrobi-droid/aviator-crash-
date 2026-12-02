@@ -140,6 +140,7 @@ private fun AdminDashboardContent(
     val bets by viewModel.allBets.collectAsStateWithLifecycle()
     val settings by viewModel.gameSettings.collectAsStateWithLifecycle()
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
+    val syncError by viewModel.syncError.collectAsStateWithLifecycle()
 
     val sections = listOf("Dashboard", "Bets", "Requests", "Users", "Rounds", "Settings")
     var selectedSection by remember { mutableIntStateOf(0) }
@@ -235,6 +236,42 @@ private fun AdminDashboardContent(
             }
         }
 
+        if (!syncError.isNullOrBlank()) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = DangerCrimson.copy(alpha = 0.14f)),
+                    border = BorderStroke(1.dp, DangerCrimson),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth().testTag("admin_sync_error_card"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "Cloud Sync Alert",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = DangerCrimson,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = syncError!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextPrimary,
+                        )
+                        OutlinedButton(
+                            onClick = { viewModel.refreshAllData(showMessage = true) },
+                            enabled = !isRefreshing,
+                            border = BorderStroke(1.dp, DangerCrimson),
+                            modifier = Modifier.height(40.dp),
+                        ) {
+                            Text("Retry Sync", color = DangerCrimson)
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(sections.indices.toList()) { idx ->
@@ -245,12 +282,7 @@ private fun AdminDashboardContent(
                     }
                     FilterChip(
                         selected = selectedSection == idx,
-                        onClick = {
-                            selectedSection = idx
-                            if (idx in listOf(0, 1, 2, 3, 4)) {
-                                viewModel.refreshAllData(showMessage = false)
-                            }
-                        },
+                        onClick = { selectedSection = idx },
                         label = { Text(labelText) },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = AviatorRed,

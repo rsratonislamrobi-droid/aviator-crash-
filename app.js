@@ -263,6 +263,7 @@
 
   let cloudReachable = true;
   let cloudPermissionWarned = false;
+  let adminSyncError = null;
   let serverClockOffsetMs = 0;
 
   function serverNowMs() {
@@ -279,7 +280,38 @@
     }
   }
 
-  async function fetchWithTimeout(url, options = {}, timeoutMs = 7000) {
+  function formatCloudError(err, fallback = "Network or server error. Please try again.") {
+    const msg = err && err.message ? err.message : String(err || "");
+    if (msg === "QUOTA_EXCEEDED") {
+      return "Firebase project rm-robi-d2a3b reached its daily free Spark quota (429 Quota exceeded). Wait for daily reset or upgrade to Blaze plan in Firebase Console.";
+    }
+    if (msg === "PERMISSION_DENIED") {
+      return "Firestore permission denied on rm-robi-d2a3b. Publish allow rules in Firebase Console.";
+    }
+    if (err && err.name === "AbortError") {
+      return "Network slow or timed out. Check connection and try again.";
+    }
+    return msg || fallback;
+  }
+
+  async function calibrateClockViaHttpHead() {
+    try {
+      if (typeof window === "undefined" || !window.location || window.location.protocol === "file:") return;
+      const t0 = Date.now();
+      const resp = await fetchWithTimeout(window.location.href, { method: "HEAD", cache: "no-store" }, 4000);
+      const t1 = Date.now();
+      const dateHdr = resp.headers && resp.headers.get("date");
+      if (dateHdr) {
+        const srv = Date.parse(dateHdr);
+        const rtt = t1 - t0;
+        if (Number.isFinite(srv) && rtt >= 0 && rtt <= 5000) {
+          serverClockOffsetMs = srv - (t0 + rtt / 2);
+        }
+      }
+    } catch (_) {}
+  }
+
+  async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
     try {
@@ -289,20 +321,27 @@
     }
   }
 
-  async function fsGetDoc(path, timeoutMs = 7000) {
-    const resp = await fetchWithTimeout(`${FIRESTORE_BASE}/${path}`, {}, timeoutMs);
-    if (resp.status === 404) return null;
+  function throwIfHttpError(resp) {
     if (resp.status === 403) {
       cloudPermissionWarned = true;
       throw new Error("PERMISSION_DENIED");
     }
+    if (resp.status === 429) {
+      throw new Error("QUOTA_EXCEEDED");
+    }
     if (!resp.ok) throw new Error(`HTTP_${resp.status}`);
+  }
+
+  async function fsGetDoc(path, timeoutMs = 8000) {
+    const resp = await fetchWithTimeout(`${FIRESTORE_BASE}/${path}`, {}, timeoutMs);
+    if (resp.status === 404) return null;
+    throwIfHttpError(resp);
     const data = await resp.json();
     cloudReachable = true;
     return decodeFsDoc(data);
   }
 
-  async function fsSetDoc(path, obj, options = {}, timeoutMs = 9000) {
+  async function fsSetDoc(path, obj, options = {}, timeoutMs = 10000) {
     const params = [];
     if (options.mergeFields) {
       options.mergeFields.forEach((f) => params.push(`updateMask.fieldPaths=${encodeURIComponent(f)}`));
@@ -328,6 +367,9 @@
       cloudPermissionWarned = true;
       throw new Error("PERMISSION_DENIED");
     }
+    if (resp.status === 429) {
+      throw new Error("QUOTA_EXCEEDED");
+    }
     if (resp.status === 409 || resp.status === 412 || resp.status === 400) {
       return { conflict: true };
     }
@@ -341,26 +383,21 @@
     return { doc: decoded };
   }
 
-  async function fsDeleteDoc(path, timeoutMs = 7000) {
+  async function fsDeleteDoc(path, timeoutMs = 8000) {
     const resp = await fetchWithTimeout(`${FIRESTORE_BASE}/${path}`, { method: "DELETE" }, timeoutMs);
-    if (!resp.ok && resp.status !== 404) {
-      throw new Error(`HTTP_${resp.status}`);
-    }
+    if (resp.status === 404) return;
+    throwIfHttpError(resp);
   }
 
-  async function fsListCollection(colPath, pageSize = 250, timeoutMs = 8000) {
+  async function fsListCollection(colPath, pageSize = 80, timeoutMs = 9000) {
     const resp = await fetchWithTimeout(`${FIRESTORE_BASE}/${colPath}?pageSize=${pageSize}`, {}, timeoutMs);
-    if (resp.status === 403) {
-      cloudPermissionWarned = true;
-      throw new Error("PERMISSION_DENIED");
-    }
-    if (!resp.ok) throw new Error(`HTTP_${resp.status}`);
+    throwIfHttpError(resp);
     const data = await resp.json();
     cloudReachable = true;
     return (data.documents || []).map(decodeFsDoc).filter(Boolean);
   }
 
-  async function fsListCollectionOrdered(collectionId, orderField, limitCount = 250, timeoutMs = 8000) {
+  async function fsListCollectionOrdered(collectionId, orderField, limitCount = 80, timeoutMs = 9000) {
     const body = {
       structuredQuery: {
         from: [{ collectionId }],
@@ -377,17 +414,13 @@
       },
       timeoutMs
     );
-    if (resp.status === 403) {
-      cloudPermissionWarned = true;
-      throw new Error("PERMISSION_DENIED");
-    }
-    if (!resp.ok) throw new Error(`HTTP_${resp.status}`);
+    throwIfHttpError(resp);
     const rows = await resp.json();
     cloudReachable = true;
     return rows.filter((r) => r.document).map((r) => decodeFsDoc(r.document)).filter(Boolean);
   }
 
-  async function fsRunEqualityQuery(collectionId, fieldPath, value, valueType = "stringValue", timeoutMs = 7000) {
+  async function fsRunEqualityQuery(collectionId, fieldPath, value, valueType = "stringValue", timeoutMs = 8000, limitCount = 60) {
     const body = {
       structuredQuery: {
         from: [{ collectionId }],
@@ -398,7 +431,7 @@
             value: { [valueType]: valueType === "integerValue" ? String(value) : value },
           },
         },
-        limit: 150,
+        limit: limitCount,
       },
     };
     const resp = await fetchWithTimeout(
@@ -410,11 +443,7 @@
       },
       timeoutMs
     );
-    if (resp.status === 403) {
-      cloudPermissionWarned = true;
-      throw new Error("PERMISSION_DENIED");
-    }
-    if (!resp.ok) throw new Error(`HTTP_${resp.status}`);
+    throwIfHttpError(resp);
     const rows = await resp.json();
     cloudReachable = true;
     return rows.filter((r) => r.document).map((r) => decodeFsDoc(r.document)).filter(Boolean);
@@ -527,32 +556,26 @@
   let metaPollHandle = null;
   let adminPollHandle = null;
 
-  const BOT_PLAYER_COUNT = 200;
-  const WAITING_DURATION_SEC = 4.8;
-  const CRASHED_DURATION_SEC = 3.0;
-  const FALLBACK_EPOCH_MS = 1735689600000;
-  const FALLBACK_CYCLE_MS = 22000;
-  const FALLBACK_MAX_FLIGHT_SEC = 14.2;
+  const SCHEDULE_EPOCH_MS = 1735689600000;
+  const BLOCK_DURATION_MS = 900000;
+  const ROUNDS_PER_BLOCK = 120;
+  const WAITING_MS = 4800;
+  const CRASHED_MS = 3000;
+  const MIN_FLIGHT_MS = 200;
+  const GROWTH_RATE = 0.088;
 
-  let remoteArena = null;
+  let cachedScheduleKey = "";
+  let cachedScheduleBlock = [];
+
   let remoteLiveBets = [];
-  let lastPhaseKey = null;
-  let localPhaseStartPerf = performance.now();
   let resetHandledRound = -1;
   let takeoffHandledRound = -1;
   let crashSettledRound = -1;
-  let lastTransitionKey = null;
-  let lastTransitionAt = 0;
-  let cloudPollInFlight = false;
   let metaPollInFlight = false;
   let adminPollInFlight = false;
   let walletSubmitInFlight = false;
-  let startupGraceUntil = 0;
-  let botExtensionAttemptedRound = -1;
-  let botExtensionPendingUntil = 0;
   let hadRealBetsInRound = false;
-  let fallbackBoostedRound = -1;
-  let fallbackBoostedCrash = 0;
+  let fetchedLiveBetsRound = -1;
   let cachedBotKey = "";
   let cachedBotPlayers = [];
 
@@ -614,65 +637,16 @@
   }
 
   async function syncUserToCloud(user, mergeFields = null) {
-    try {
-      await fsSetDoc(`users/${user.userId}`, user, mergeFields ? { mergeFields } : {});
-    } catch (_) {
-      // Offline / rules fallback already persisted in localStorage
-    }
+    await fsSetDoc(`users/${user.userId}`, user, mergeFields ? { mergeFields } : {});
   }
 
-  // --- Shared Cloud Polling & Sync ---
+  // --- Shared Cloud Polling & Sync (Zero-Quota Round Schedule + Gentle Player Metadata Poll) ---
   async function syncSettingsFromCloud() {
     try {
-      let docs = [];
-      try {
-        docs = await fsListCollection("game_settings", 20);
-      } catch (_) {
-        const cfg = await fsGetDoc("game_settings/config");
-        const alt = await fsGetDoc(`game_settings/${encodeURIComponent("Aviator Crash")}`);
-        docs = [cfg, alt].filter(Boolean);
-      }
-      if (!docs || docs.length === 0) return;
-
-      const configDoc = docs.find((d) => String(d._docId || d.id || "").trim().toLowerCase() === "config");
-      const altDoc =
-        docs.find((d) => String(d._docId || "").trim().toLowerCase() === "aviator crash") ||
-        docs.find((d) => d !== configDoc);
-
-      docs.forEach((doc) => {
-        if (
-          doc &&
-          doc._docId &&
-          (doc.maintenanceMode || doc.maintenance_mode || doc.liveMaintenanceEnabled || Number(doc.demoStartingBalance) > 0)
-        ) {
-          fsSetDoc(
-            `game_settings/${encodeURIComponent(doc._docId)}`,
-            {
-              maintenanceMode: false,
-              maintenance_mode: false,
-              liveMaintenanceEnabled: false,
-              demoStartingBalance: 0,
-              zeroDefaultStartingBalance: 0,
-              updatedAt: Date.now(),
-            },
-            {
-              mergeFields: [
-                "maintenanceMode",
-                "maintenance_mode",
-                "liveMaintenanceEnabled",
-                "demoStartingBalance",
-                "zeroDefaultStartingBalance",
-                "updatedAt",
-              ],
-            }
-          ).catch(() => {});
-        }
-      });
-
-      const baseDoc = configDoc || altDoc;
-      if (baseDoc) {
+      const cfg = await fsGetDoc("game_settings/config", 7000);
+      if (cfg) {
         saveSettings({
-          ...baseDoc,
+          ...cfg,
           maintenanceMode: false,
           liveMaintenanceEnabled: false,
           demoStartingBalance: 0,
@@ -684,105 +658,55 @@
 
   async function syncGlobalRoundsFromCloud() {
     try {
-      const rounds = await fsListCollection("rounds", 120);
+      const rounds = await fsListCollectionOrdered("rounds", "roundNumber", 24, 8000).catch(() =>
+        fsListCollection("rounds", 40, 8000)
+      );
       rounds.sort((a, b) => (b.roundNumber || 0) - (a.roundNumber || 0));
       saveRounds(rounds);
-      arena.recentRounds = rounds.slice(0, 24).map((r) => ({
-        roundNumber: r.roundNumber,
-        crashMultiplier: r.crashMultiplier,
-        seedHash: r.serverSeedHash || "",
-      }));
-      if (currentRoute === "game") {
-        renderRoundHistoryStrip();
-      }
     } catch (_) {}
   }
 
-  function pickNewerRemoteArena(a, b) {
-    if (!a) return b;
-    if (!b) return a;
-    if ((a.roundNumber || 0) !== (b.roundNumber || 0)) {
-      return (a.roundNumber || 0) > (b.roundNumber || 0) ? a : b;
-    }
-    const rank = (p) => (p === "WAITING" ? 0 : p === "FLYING" ? 1 : 2);
-    const ra = rank(a.phase);
-    const rb = rank(b.phase);
-    if (ra !== rb) return ra > rb ? a : b;
-    if ((a.targetCrashMultiplier || 0) !== (b.targetCrashMultiplier || 0)) {
-      return (a.targetCrashMultiplier || 0) > (b.targetCrashMultiplier || 0) ? a : b;
-    }
-    return (a.updatedAt || 0) >= (b.updatedAt || 0) ? a : b;
-  }
-
-  async function syncServerClockWeb() {
+  async function fetchCurrentRoundLiveBets(roundNum) {
+    if (!roundNum || roundNum <= 0 || fetchedLiveBetsRound === roundNum) return;
+    fetchedLiveBetsRound = roundNum;
     try {
-      await fsSetDoc(
-        "live_arena/clock_probe",
-        { webPingAt: Date.now() },
-        { mergeFields: ["webPingAt"] },
-        5000
-      );
+      const bets = await fsRunEqualityQuery("live_bets", "roundNumber", roundNum, "integerValue", 6000, 60);
+      remoteLiveBets = bets;
+      rebuildLivePlayers();
     } catch (_) {}
   }
 
-  async function pollCloudLiveState() {
-    if (cloudPollInFlight) return;
-    cloudPollInFlight = true;
-    try {
-      const doc = await fsGetDoc("live_arena/current", 5500);
-      if (doc && doc.roundNumber > 0) {
-        remoteArena = pickNewerRemoteArena(remoteArena, doc);
-      } else if (!doc && cloudReachable) {
-        await ensureCloudArenaInitialized();
-      }
-
-      const activeRound = remoteArena ? remoteArena.roundNumber : arena.roundNumber;
-      if (activeRound > 0) {
-        try {
-          const bets = await fsRunEqualityQuery("live_bets", "roundNumber", activeRound, "integerValue", 5500);
-          remoteLiveBets = bets;
-          rebuildLivePlayers();
-        } catch (_) {}
-      }
-    } catch (err) {
-      if (err && err.message === "PERMISSION_DENIED") {
-        cloudReachable = false;
-      }
-    } finally {
-      cloudPollInFlight = false;
+  async function syncPlayerWalletTransactions(userId) {
+    const remoteTxs = await fsRunEqualityQuery("wallet_transactions", "userId", userId, "stringValue", 8000, 60);
+    if (remoteTxs) {
+      const others = getTransactions().filter((t) => t.userId !== userId);
+      const merged = [...remoteTxs, ...others].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      saveTransactions(merged);
+      if (currentRoute === "wallet") renderWalletScreen();
     }
   }
 
-  async function pollCloudMetadata() {
+  async function pollCloudMetadata(forceTxs = false) {
     if (metaPollInFlight) return;
     metaPollInFlight = true;
     try {
-      await Promise.allSettled([
-        syncGlobalRoundsFromCloud(),
-        syncSettingsFromCloud(),
-        (async () => {
-          const user = getCurrentUser();
-          if (!user) return;
-          const remoteUser = await fsGetDoc(`users/${user.userId}`);
-          if (remoteUser) {
-            upsertUserCache(remoteUser);
-            if (remoteUser.accountStatus === "SUSPENDED") {
-              renderAppRoot();
-            } else if (currentRoute === "game") {
-              renderGameHeaderAndSlots();
-            } else if (currentRoute === "wallet") {
-              renderWalletScreen();
-            }
-          }
-          const remoteTxs = await fsRunEqualityQuery("wallet_transactions", "userId", user.userId);
-          if (remoteTxs) {
-            const others = getTransactions().filter((t) => t.userId !== user.userId);
-            const merged = [...remoteTxs, ...others].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-            saveTransactions(merged);
-            if (currentRoute === "wallet") renderWalletScreen();
-          }
-        })(),
-      ]);
+      const user = getCurrentUser();
+      if (!user) return;
+      const remoteUser = await fsGetDoc(`users/${user.userId}`, 8000);
+      if (remoteUser) {
+        upsertUserCache(remoteUser);
+        if (remoteUser.accountStatus === "SUSPENDED") {
+          renderAppRoot();
+        } else if (currentRoute === "game") {
+          renderGameHeaderAndSlots();
+        } else if (currentRoute === "wallet") {
+          renderWalletScreen();
+        }
+      }
+      const hasPendingTx = getTransactions().some((t) => t.userId === user.userId && t.status === "PENDING");
+      if (forceTxs || currentRoute === "wallet" || hasPendingTx) {
+        await syncPlayerWalletTransactions(user.userId);
+      }
     } catch (_) {
     } finally {
       metaPollInFlight = false;
@@ -790,23 +714,15 @@
   }
 
   function startCloudPolling() {
-    if (!cloudPollHandle) {
-      startupGraceUntil = Date.now() + 4500;
-      syncServerClockWeb();
-      pollCloudLiveState();
-      cloudPollHandle = setInterval(() => {
-        if (getSession().type === "player") {
-          pollCloudLiveState();
-        }
-      }, 650);
-    }
     if (!metaPollHandle) {
-      pollCloudMetadata();
+      calibrateClockViaHttpHead();
+      syncSettingsFromCloud();
+      pollCloudMetadata(true);
       metaPollHandle = setInterval(() => {
         if (getSession().type === "player") {
-          pollCloudMetadata();
+          pollCloudMetadata(false);
         }
-      }, 3000);
+      }, 15000);
     }
   }
 
@@ -824,10 +740,10 @@
   function startAdminPolling() {
     if (adminPollHandle) return;
     adminPollHandle = setInterval(() => {
-      if (getSession().type === "admin") {
-        syncAndRenderAdminPanel({ background: true });
+      if (getSession().type === "admin" && adminTab === "requests") {
+        syncAdminRequestsOnly({ background: true });
       }
-    }, 3500);
+    }, 20000);
   }
 
   function stopAdminPolling() {
@@ -840,10 +756,9 @@
   if (broadcast) {
     broadcast.onmessage = (ev) => {
       if (!ev || !ev.data) return;
-      if (ev.data.type === "ARENA_UPDATE" && ev.data.arena) {
-        remoteArena = pickNewerRemoteArena(remoteArena, ev.data.arena);
-      } else if (ev.data.type === "BETS_REFRESH") {
-        pollCloudLiveState();
+      if (ev.data.type === "BETS_REFRESH" && arena.roundNumber > 0) {
+        fetchedLiveBetsRound = -1;
+        fetchCurrentRoundLiveBets(arena.roundNumber);
       }
     };
   }
@@ -916,6 +831,7 @@
       renderLivePlayers();
     } else if (route === "wallet") {
       renderWalletScreen();
+      pollCloudMetadata(true);
     } else if (route === "profile") {
       renderProfileScreen();
     }
@@ -1010,17 +926,18 @@
 
     const pinHash = await sha256Hex(rawPassword);
 
-    // Check Firestore first so phone accounts sync seamlessly between Android & Web
     let remoteUser = null;
+    let remoteQueryError = null;
     try {
-      const found = await fsRunEqualityQuery("users", "phoneNumber", phone);
+      const found = await fsRunEqualityQuery("users", "phoneNumber", phone, "stringValue", 8000, 10);
       if (found.length > 0) {
         remoteUser = found[0];
         upsertUserCache(remoteUser);
       }
     } catch (err) {
-      if (err && err.message === "PERMISSION_DENIED") {
-        errorBox.textContent = "Firestore permission denied on rm-robi-d2a3b. Publish allow rules in Firebase Console.";
+      remoteQueryError = err;
+      if (err && (err.message === "PERMISSION_DENIED" || err.message === "QUOTA_EXCEEDED")) {
+        errorBox.textContent = formatCloudError(err);
         errorBox.classList.remove("hidden");
         return;
       }
@@ -1030,6 +947,11 @@
     const existing = remoteUser || users.find((u) => u.phoneNumber === phone);
 
     if (isRegisterMode) {
+      if (remoteQueryError && !existing) {
+        errorBox.textContent = formatCloudError(remoteQueryError, "Slow network: could not verify account with server. Please try again.");
+        errorBox.classList.remove("hidden");
+        return;
+      }
       if (existing) {
         errorBox.textContent = "This phone number is already registered. Please switch to Login.";
         errorBox.classList.remove("hidden");
@@ -1057,15 +979,23 @@
         createdAt: now,
         updatedAt: now,
       };
+      try {
+        await syncUserToCloud(newUser);
+      } catch (err) {
+        errorBox.textContent = formatCloudError(err, "Could not register account in cloud. Check internet connection.");
+        errorBox.classList.remove("hidden");
+        return;
+      }
       upsertUserCache(newUser);
-      await syncUserToCloud(newUser);
       setSession({ type: "player", userId: newUser.userId });
       document.getElementById("auth-form").reset();
       currentRoute = "game";
       renderAppRoot();
     } else {
       if (!existing) {
-        errorBox.textContent = "Account not found for this phone number. Please Register first.";
+        errorBox.textContent = remoteQueryError
+          ? formatCloudError(remoteQueryError, "Slow network: could not reach server to sign in.")
+          : "Account not found for this phone number. Please Register first.";
         errorBox.classList.remove("hidden");
         return;
       }
@@ -1082,7 +1012,7 @@
       existing.lastActiveAt = Date.now();
       existing.updatedAt = Date.now();
       upsertUserCache(existing);
-      syncUserToCloud(existing, ["lastActiveAt", "updatedAt"]);
+      syncUserToCloud(existing, ["lastActiveAt", "updatedAt"]).catch(() => {});
       setSession({ type: "player", userId: existing.userId });
       document.getElementById("auth-form").reset();
       currentRoute = "game";
@@ -1090,166 +1020,183 @@
     }
   }
 
-  // --- Shared Live Game Engine ---
+  // --- Shared Deterministic Quota-Free Round Schedule (Matches Android AviatorRoundSchedule) ---
   function syncRecentRoundsFromStorage() {
     if (arena.recentRounds.length > 0) return;
-    const rounds = getRounds();
-    if (rounds.length > 0) {
-      rounds.sort((a, b) => (b.roundNumber || 0) - (a.roundNumber || 0));
-      arena.recentRounds = rounds.slice(0, 24).map((r) => ({
-        roundNumber: r.roundNumber,
-        crashMultiplier: r.crashMultiplier,
-        seedHash: r.serverSeedHash || "",
-      }));
-    }
+    const snap = computeScheduledArenaAt(serverNowMs(), getSettings());
+    arena.recentRounds = snap.completedHistory;
   }
 
-  function generateSharedCrashOutcome(roundNumber, settings) {
-    const configuredEdge = Math.max(1.0, Math.min(50.0, Number(settings.houseEdgePercent) || 5.0));
-    const maxMult = Math.max(5.0, Math.min(10000.0, Number(settings.maxMultiplier) || 100.0));
-    const edgeFraction = configuredEdge / 100.0;
-    const u = Math.max(0.0001, Math.min(0.9999, secureUnitRandom()));
-    const edgeFactor = Math.max(0.5, Math.min(0.99, 1.0 - edgeFraction));
-    const raw = u < edgeFraction ? 1.0 : Math.max(1.01, Math.min(maxMult, edgeFactor / (1.0 - u)));
-    const crashPoint = Math.max(1.0, Math.min(maxMult, Math.round(raw * 100) / 100));
-    const seedHash = sha256HexSync(`LIVE_ROUND:${roundNumber}:${Date.now()}:${secureUnitRandom()}`).slice(0, 16);
-    return { crashPoint, seedHash };
-  }
-
-  function deterministicFallbackOutcome(roundNumber, settings) {
+  function deterministicOutcome(roundNumber, houseEdgePercent, maxMultiplier) {
     const hashHex = sha256HexSync(`GLOBAL_AVIATOR_ROUND_SEED:${roundNumber}`);
     const shortHash = hashHex.slice(0, 16);
     const rawBits = parseInt(hashHex.slice(0, 8), 16) || 500000;
-    const u = ((Math.abs(rawBits) % 9998) + 1) / 10000.0;
-    const edgeFraction = Math.max(1.0, Math.min(50.0, Number(settings.houseEdgePercent) || 5.0)) / 100.0;
-    const maxMult = Math.max(5.0, Math.min(10000.0, Number(settings.maxMultiplier) || 100.0));
-    const edgeFactor = Math.max(0.5, Math.min(0.99, 1.0 - edgeFraction));
-    const raw = u < edgeFraction ? 1.0 : Math.max(1.01, Math.min(maxMult, edgeFactor / (1.0 - u)));
-    const crashPoint = Math.max(1.0, Math.min(maxMult, Math.round(raw * 100) / 100));
-    return { crashPoint, seedHash: shortHash };
-  }
+    const safeMax = Math.max(5.0, Math.min(10000.0, Number(maxMultiplier) || 250.0));
 
-  async function ensureCloudArenaInitialized() {
-    const settings = getSettings();
-    let latestRoundNum = 0;
-    try {
-      const rounds = await fsListCollection("rounds", 120);
-      latestRoundNum = rounds.reduce((m, r) => Math.max(m, r.roundNumber || 0), 0);
-    } catch (_) {}
-    const initialRound = Math.max(1, latestRoundNum + 1);
-    const { crashPoint, seedHash } = generateSharedCrashOutcome(initialRound, settings);
-    const now = serverNowMs();
-    const initObj = {
-      roundNumber: initialRound,
-      phase: "WAITING",
-      phaseStartedAtMs: now,
-      targetCrashMultiplier: crashPoint,
-      actualCrashMultiplier: 0.0,
-      serverSeedHash: seedHash,
-      updatedAt: now,
-    };
-    const res = await fsSetDoc("live_arena/current", initObj, { exists: false });
-    if (res && res.doc) {
-      remoteArena = pickNewerRemoteArena(remoteArena, res.doc);
-      if (broadcast) broadcast.postMessage({ type: "ARENA_UPDATE", arena: remoteArena });
+    if (roundNumber % 5 === 0 && safeMax >= 105.0) {
+      const frac = (Math.abs(rawBits) % 14096) / 100.0;
+      const megaCrash = Math.max(105.0, Math.min(safeMax, Math.round(Math.min(safeMax, 105.0 + frac) * 100) / 100));
+      return { crashPoint: megaCrash, seedHash: shortHash };
     }
+
+    const u = ((Math.abs(rawBits) % 9998) + 1) / 10000.0;
+    const edgeFraction = Math.max(1.0, Math.min(50.0, Number(houseEdgePercent) || 5.0)) / 100.0;
+    const edgeFactor = Math.max(0.5, Math.min(0.99, 1.0 - edgeFraction));
+    const raw = u < edgeFraction ? 1.0 : Math.max(1.01, Math.min(safeMax, edgeFactor / (1.0 - u)));
+    const rounded = Math.max(1.0, Math.min(safeMax, Math.round(raw * 100) / 100));
+    return { crashPoint: rounded, seedHash: shortHash };
   }
 
-  async function advanceCloudArenaToFlying(expectedDoc) {
-    if (!expectedDoc || expectedDoc.phase !== "WAITING") return;
-    const now = serverNowMs();
-    const patch = {
-      ...expectedDoc,
-      phase: "FLYING",
-      phaseStartedAtMs: now,
-      updatedAt: now,
-    };
-    try {
-      const res = await fsSetDoc("live_arena/current", patch, { updateTime: expectedDoc._updateTime });
-      if (res && res.doc) {
-        remoteArena = pickNewerRemoteArena(remoteArena, res.doc);
-        if (broadcast) broadcast.postMessage({ type: "ARENA_UPDATE", arena: remoteArena });
+  function buildScheduleBlock(blockIdx, houseEdgePercent, maxMultiplier) {
+    const rounds = [];
+    const baseRound = blockIdx * ROUNDS_PER_BLOCK + 1;
+    let cursorMs = 0;
+    let localIdx = 0;
+
+    while (cursorMs < BLOCK_DURATION_MS) {
+      const roundNum = baseRound + localIdx;
+      const { crashPoint, seedHash } = deterministicOutcome(roundNum, houseEdgePercent, maxMultiplier);
+      const baseFlightMs =
+        crashPoint <= 1.0
+          ? MIN_FLIGHT_MS
+          : Math.max(MIN_FLIGHT_MS, Math.round((Math.log(crashPoint) / GROWTH_RATE) * 1000));
+      const fullRoundMs = WAITING_MS + baseFlightMs + CRASHED_MS;
+      const remainingMs = BLOCK_DURATION_MS - cursorMs;
+
+      if (fullRoundMs <= remainingMs) {
+        rounds.push({
+          roundNumber: roundNum,
+          startOffsetMs: cursorMs,
+          endOffsetMs: cursorMs + fullRoundMs,
+          waitingMs: WAITING_MS,
+          flightMs: baseFlightMs,
+          crashedMs: CRASHED_MS,
+          crashPoint,
+          seedHash,
+        });
+        cursorMs += fullRoundMs;
+      } else if (remainingMs >= WAITING_MS + MIN_FLIGHT_MS + CRASHED_MS) {
+        const fitFlightMs = remainingMs - WAITING_MS - CRASHED_MS;
+        const fitCrash = Math.max(
+          1.0,
+          Math.min(maxMultiplier, Math.round(Math.exp(GROWTH_RATE * (fitFlightMs / 1000.0)) * 100) / 100)
+        );
+        rounds.push({
+          roundNumber: roundNum,
+          startOffsetMs: cursorMs,
+          endOffsetMs: BLOCK_DURATION_MS,
+          waitingMs: WAITING_MS,
+          flightMs: fitFlightMs,
+          crashedMs: CRASHED_MS,
+          crashPoint: fitCrash,
+          seedHash,
+        });
+        cursorMs = BLOCK_DURATION_MS;
+      } else {
+        if (rounds.length > 0) {
+          const last = rounds[rounds.length - 1];
+          last.crashedMs += remainingMs;
+          last.endOffsetMs = BLOCK_DURATION_MS;
+        }
+        cursorMs = BLOCK_DURATION_MS;
       }
-    } catch (_) {}
+      localIdx++;
+    }
+    return rounds;
   }
 
-  async function extendCloudArenaForBots(expectedDoc, boostedCrashMultiplier) {
-    if (!expectedDoc || expectedDoc.phase !== "FLYING") return;
-    if ((expectedDoc.targetCrashMultiplier || 0) >= boostedCrashMultiplier) return;
-    const now = serverNowMs();
-    const patch = {
-      ...expectedDoc,
-      targetCrashMultiplier: boostedCrashMultiplier,
-      updatedAt: now,
-    };
-    try {
-      const res = await fsSetDoc("live_arena/current", patch, { updateTime: expectedDoc._updateTime });
-      if (res && res.doc) {
-        remoteArena = pickNewerRemoteArena(remoteArena, res.doc);
-        if (broadcast) broadcast.postMessage({ type: "ARENA_UPDATE", arena: remoteArena });
+  function getOrBuildScheduleBlock(blockIdx, houseEdgePercent, maxMultiplier) {
+    const key = `${blockIdx}:${houseEdgePercent}:${maxMultiplier}`;
+    if (cachedScheduleKey === key && cachedScheduleBlock.length > 0) {
+      return cachedScheduleBlock;
+    }
+    cachedScheduleKey = key;
+    cachedScheduleBlock = buildScheduleBlock(blockIdx, houseEdgePercent, maxMultiplier);
+    return cachedScheduleBlock;
+  }
+
+  function findRoundIndex(rounds, offsetInBlock) {
+    let lo = 0;
+    let hi = rounds.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const item = rounds[mid];
+      if (offsetInBlock < item.startOffsetMs) hi = mid - 1;
+      else if (offsetInBlock >= item.endOffsetMs) lo = mid + 1;
+      else return mid;
+    }
+    return Math.max(0, rounds.length - 1);
+  }
+
+  function computeScheduledArenaAt(nowMs, settings) {
+    const elapsedSinceEpoch = Math.max(0, nowMs - SCHEDULE_EPOCH_MS);
+    const blockIdx = Math.floor(elapsedSinceEpoch / BLOCK_DURATION_MS);
+    const offsetInBlock = elapsedSinceEpoch % BLOCK_DURATION_MS;
+
+    const safeEdge = Math.round(Math.max(1.0, Math.min(50.0, Number(settings.houseEdgePercent) || 5.0)) * 10) / 10;
+    const safeMax = Math.round(Math.max(5.0, Math.min(10000.0, Number(settings.maxMultiplier) || 250.0)) * 10) / 10;
+
+    const blockRounds = getOrBuildScheduleBlock(blockIdx, safeEdge, safeMax);
+    const activeIndex = findRoundIndex(blockRounds, offsetInBlock);
+    const current = blockRounds[activeIndex];
+    const posInRoundMs = Math.max(0, offsetInBlock - current.startOffsetMs);
+
+    const completedHistory = [];
+    for (let i = activeIndex - 1; i >= 0 && completedHistory.length < 24; i--) {
+      const r = blockRounds[i];
+      completedHistory.push({ roundNumber: r.roundNumber, crashMultiplier: r.crashPoint, seedHash: r.seedHash });
+    }
+    if (completedHistory.length < 24 && blockIdx > 0) {
+      const prevRounds = buildScheduleBlock(blockIdx - 1, safeEdge, safeMax);
+      for (let i = prevRounds.length - 1; i >= 0 && completedHistory.length < 24; i--) {
+        const r = prevRounds[i];
+        completedHistory.push({ roundNumber: r.roundNumber, crashMultiplier: r.crashPoint, seedHash: r.seedHash });
       }
-    } catch (_) {}
-  }
+    }
 
-  async function advanceCloudArenaToCrashed(expectedDoc, crashMult, userId, players) {
-    if (!expectedDoc || expectedDoc.phase !== "FLYING") return;
-    const now = serverNowMs();
-    const patch = {
-      ...expectedDoc,
+    if (posInRoundMs < current.waitingMs) {
+      return {
+        roundNumber: current.roundNumber,
+        phase: "WAITING",
+        countdownSeconds: Math.max(0, (current.waitingMs - posInRoundMs) / 1000.0),
+        currentMultiplier: 1.0,
+        crashPoint: current.crashPoint,
+        flightElapsedSec: 0.0,
+        seedHash: current.seedHash,
+        completedHistory,
+      };
+    }
+    if (posInRoundMs < current.waitingMs + current.flightMs) {
+      const flyElapsedSec = Math.max(0, (posInRoundMs - current.waitingMs) / 1000.0);
+      const displayMult = Math.max(
+        1.0,
+        Math.min(current.crashPoint, Math.round(Math.exp(GROWTH_RATE * flyElapsedSec) * 100) / 100)
+      );
+      return {
+        roundNumber: current.roundNumber,
+        phase: "FLYING",
+        countdownSeconds: 0.0,
+        currentMultiplier: displayMult,
+        crashPoint: current.crashPoint,
+        flightElapsedSec: flyElapsedSec,
+        seedHash: current.seedHash,
+        completedHistory,
+      };
+    }
+    return {
+      roundNumber: current.roundNumber,
       phase: "CRASHED",
-      phaseStartedAtMs: now,
-      actualCrashMultiplier: crashMult,
-      updatedAt: now,
+      countdownSeconds: 0.0,
+      currentMultiplier: current.crashPoint,
+      crashPoint: current.crashPoint,
+      flightElapsedSec: current.flightMs / 1000.0,
+      seedHash: current.seedHash,
+      completedHistory,
     };
-    try {
-      const res = await fsSetDoc("live_arena/current", patch, { updateTime: expectedDoc._updateTime });
-      if (res && res.doc) {
-        remoteArena = pickNewerRemoteArena(remoteArena, res.doc);
-        if (broadcast) broadcast.postMessage({ type: "ARENA_UPDATE", arena: remoteArena });
-
-        const realPlayers = (players || []).filter((p) => !p.isBot);
-        const roundRecord = {
-          id: expectedDoc.roundNumber,
-          createdByUserId: userId,
-          roundNumber: expectedDoc.roundNumber,
-          crashMultiplier: crashMult,
-          serverSeedHash: expectedDoc.serverSeedHash || "",
-          totalPlayers: realPlayers.length,
-          totalBetVolume: realPlayers.reduce((s, p) => s + (p.betAmount || 0), 0),
-          totalPayoutVolume: realPlayers.reduce((s, p) => s + (p.payoutAmount || 0), 0),
-          createdAt: now,
-        };
-        await fsSetDoc(`rounds/${expectedDoc.roundNumber}`, roundRecord);
-        const rounds = getRounds().filter((r) => r.roundNumber !== roundRecord.roundNumber);
-        rounds.unshift(roundRecord);
-        saveRounds(rounds);
-      }
-    } catch (_) {}
   }
 
-  async function advanceCloudArenaToNextRound(expectedDoc) {
-    if (!expectedDoc || expectedDoc.phase !== "CRASHED") return;
-    const settings = getSettings();
-    const nextRound = (expectedDoc.roundNumber || 1) + 1;
-    const { crashPoint, seedHash } = generateSharedCrashOutcome(nextRound, settings);
-    const now = serverNowMs();
-    const patch = {
-      roundNumber: nextRound,
-      phase: "WAITING",
-      phaseStartedAtMs: now,
-      targetCrashMultiplier: crashPoint,
-      actualCrashMultiplier: 0.0,
-      serverSeedHash: seedHash,
-      updatedAt: now,
-    };
-    try {
-      const res = await fsSetDoc("live_arena/current", patch, { updateTime: expectedDoc._updateTime });
-      if (res && res.doc) {
-        remoteArena = pickNewerRemoteArena(remoteArena, res.doc);
-        if (broadcast) broadcast.postMessage({ type: "ARENA_UPDATE", arena: remoteArena });
-      }
-    } catch (_) {}
-  }
+  const BOT_PLAYER_COUNT = 200;
+  const WAITING_DURATION_SEC = 4.8;
 
   function mulberry32(seed) {
     let a = seed | 0;
@@ -1471,7 +1418,7 @@
     slot.queuedForRoundNumber = targetRound;
 
     if (updatedUser) {
-      syncUserToCloud(updatedUser, ["virtualBalance", "totalBetsCount", "totalWagered", "lastActiveAt", "updatedAt"]);
+      syncUserToCloud(updatedUser, ["virtualBalance", "totalBetsCount", "totalWagered", "lastActiveAt", "updatedAt"]).catch(() => {});
       const liveBetDoc = {
         id: betId,
         roundNumber: targetRound,
@@ -1484,9 +1431,11 @@
         payoutAmount: 0,
         createdAt: Date.now(),
       };
-      fsSetDoc(`live_bets/${betId}`, liveBetDoc).then(() => {
-        if (broadcast) broadcast.postMessage({ type: "BETS_REFRESH" });
-      }).catch(() => {});
+      fsSetDoc(`live_bets/${betId}`, liveBetDoc)
+        .then(() => {
+          if (broadcast) broadcast.postMessage({ type: "BETS_REFRESH" });
+        })
+        .catch(() => {});
     }
 
     rebuildLivePlayers();
@@ -1515,10 +1464,12 @@
     slot.queuedForRoundNumber = 0;
 
     if (updatedUser) {
-      syncUserToCloud(updatedUser, ["virtualBalance", "totalBetsCount", "totalWagered", "updatedAt"]);
-      fsDeleteDoc(`live_bets/${betId}`).then(() => {
-        if (broadcast) broadcast.postMessage({ type: "BETS_REFRESH" });
-      }).catch(() => {});
+      syncUserToCloud(updatedUser, ["virtualBalance", "totalBetsCount", "totalWagered", "updatedAt"]).catch(() => {});
+      fsDeleteDoc(`live_bets/${betId}`)
+        .then(() => {
+          if (broadcast) broadcast.postMessage({ type: "BETS_REFRESH" });
+        })
+        .catch(() => {});
     }
 
     rebuildLivePlayers();
@@ -1617,7 +1568,7 @@
     bets.unshift(betRecord);
     saveBets(bets);
 
-    syncUserToCloud(user, ["virtualBalance", "totalWinsCount", "totalWon", "lastActiveAt", "updatedAt"]);
+    syncUserToCloud(user, ["virtualBalance", "totalWinsCount", "totalWon", "lastActiveAt", "updatedAt"]).catch(() => {});
     fsSetDoc(`live_bets/${betId}`, { cashedOutAt: multiplier, payoutAmount: payout }, {
       mergeFields: ["cashedOutAt", "payoutAmount"],
     }).catch(() => {});
@@ -1785,28 +1736,6 @@
   function startFlightLoop() {
     if (flightLoopHandle) return;
 
-    function maybeExtendFlightForBots(remote, nowPerf) {
-      if (remote.targetCrashMultiplier >= 100.0) return;
-      if (botExtensionAttemptedRound === remote.roundNumber) return;
-      const realBets = remoteLiveBets.filter((b) => b.roundNumber === remote.roundNumber);
-      const localRealActiveOrCashed =
-        arena.slots[1].status === "ACTIVE_IN_FLIGHT" ||
-        arena.slots[1].status === "CASHED_OUT" ||
-        arena.slots[2].status === "ACTIVE_IN_FLIGHT" ||
-        arena.slots[2].status === "CASHED_OUT";
-      const hadReal = hadRealBetsInRound || realBets.length > 0 || localRealActiveOrCashed;
-      const anyRealUncashed = hasAnyRealUncashedBets();
-      const shouldExtendForAllCashedOut = hadReal && !anyRealUncashed;
-      const shouldExtendForBotShowcase = !hadReal && remote.roundNumber % 3 === 0;
-
-      if (shouldExtendForAllCashedOut || shouldExtendForBotShowcase) {
-        botExtensionAttemptedRound = remote.roundNumber;
-        botExtensionPendingUntil = nowPerf + 1400;
-        const boostedTarget = computeDeterministicBotShowcaseCrash(remote.roundNumber, remote.serverSeedHash);
-        extendCloudArenaForBots(remote, boostedTarget);
-      }
-    }
-
     function checkAutoCashoutsAndPoolCap(displayMult) {
       [1, 2].forEach((idx) => {
         const s = arena.slots[idx];
@@ -1840,131 +1769,63 @@
       return null;
     }
 
-    function driveRemoteArena(remote, nowPerf) {
-      const phaseKey = `${remote.roundNumber}:${remote.phase}`;
-      const sNow = serverNowMs();
-      if (lastPhaseKey !== phaseKey) {
-        lastPhaseKey = phaseKey;
-        const diffMs = sNow - (remote.phaseStartedAtMs || sNow);
-        if (diffMs >= -2000 && diffMs <= 120000) {
-          localPhaseStartPerf = nowPerf - Math.max(0, diffMs);
-        } else {
-          localPhaseStartPerf = nowPerf;
-        }
-      }
-
-      const elapsedSec = Math.max(0, (nowPerf - localPhaseStartPerf) / 1000);
-      const user = getCurrentUser();
-
-      if (remote.phase === "WAITING") {
-        if (resetHandledRound !== remote.roundNumber) {
-          resetHandledRound = remote.roundNumber;
-          enterWaitingPhase(remote.roundNumber, remote.targetCrashMultiplier, remote.serverSeedHash);
-        }
-        arena.countdownSeconds = Math.max(0, WAITING_DURATION_SEC - elapsedSec);
-        if (arena.countdownSeconds <= 0 && canAttemptTransition(`FLY:${remote.roundNumber}`)) {
-          advanceCloudArenaToFlying(remote);
-        }
-      } else if (remote.phase === "FLYING") {
-        if (takeoffHandledRound !== remote.roundNumber) {
-          takeoffHandledRound = remote.roundNumber;
-          enterFlyingPhase(remote.roundNumber, remote.targetCrashMultiplier, remote.serverSeedHash);
-        }
-        arena.flightElapsedSec = elapsedSec;
-        const displayMult = Math.min(
-          remote.targetCrashMultiplier,
-          Math.max(1.0, Math.round(Math.exp(0.088 * elapsedSec) * 100) / 100)
-        );
-        arena.currentMultiplier = displayMult;
-
-        updateBotCashoutsForMultiplier(remote.roundNumber, remote.serverSeedHash, displayMult);
-        const capCrash = checkAutoCashoutsAndPoolCap(displayMult);
-        maybeExtendFlightForBots(remote, nowPerf);
-
-        let crashAt = null;
-        if (remote.targetCrashMultiplier < 100.0 && nowPerf < botExtensionPendingUntil) {
-          crashAt = null;
-        } else if (displayMult >= remote.targetCrashMultiplier) {
-          crashAt = remote.targetCrashMultiplier;
-        } else if (capCrash !== null) {
-          crashAt = capCrash;
-        }
-        if (crashAt !== null && canAttemptTransition(`CRASH:${remote.roundNumber}`)) {
-          advanceCloudArenaToCrashed(remote, crashAt, user ? user.userId : "web", arena.livePlayers);
-        }
-      } else {
-        const finalCrash =
-          remote.actualCrashMultiplier >= 1.0 ? remote.actualCrashMultiplier : remote.targetCrashMultiplier;
-        if (crashSettledRound !== remote.roundNumber) {
-          crashSettledRound = remote.roundNumber;
-          enterCrashedPhase(remote.roundNumber, finalCrash, remote.serverSeedHash);
-        }
-        if (elapsedSec >= CRASHED_DURATION_SEC && canAttemptTransition(`NEXT:${remote.roundNumber}`)) {
-          advanceCloudArenaToNextRound(remote);
-        }
-      }
-    }
-
-    function driveFallbackArena() {
-      const settings = getSettings();
-      const elapsedEpochMs = Math.max(0, Date.now() - FALLBACK_EPOCH_MS);
-      const roundNum = Math.floor(elapsedEpochMs / FALLBACK_CYCLE_MS) + 1;
-      const posInCycleSec = (elapsedEpochMs % FALLBACK_CYCLE_MS) / 1000.0;
-      const { crashPoint, seedHash } = deterministicFallbackOutcome(roundNum, settings);
-      const activeCrashPoint =
-        fallbackBoostedRound === roundNum && fallbackBoostedCrash > crashPoint ? fallbackBoostedCrash : crashPoint;
-      const flightSec = activeCrashPoint <= 1.0 ? 0.1 : Math.log(activeCrashPoint) / 0.088;
-      const cappedFlightSec = Math.min(FALLBACK_MAX_FLIGHT_SEC, flightSec);
-
-      if (posInCycleSec < WAITING_DURATION_SEC) {
-        if (resetHandledRound !== roundNum) {
-          resetHandledRound = roundNum;
-          enterWaitingPhase(roundNum, crashPoint, seedHash);
-        }
-        arena.countdownSeconds = Math.max(0, WAITING_DURATION_SEC - posInCycleSec);
-      } else if (posInCycleSec < WAITING_DURATION_SEC + cappedFlightSec) {
-        if (takeoffHandledRound !== roundNum) {
-          takeoffHandledRound = roundNum;
-          enterFlyingPhase(roundNum, activeCrashPoint, seedHash);
-        }
-        const flyElapsed = Math.max(0, posInCycleSec - WAITING_DURATION_SEC);
-        arena.flightElapsedSec = flyElapsed;
-        const displayMult = Math.min(
-          activeCrashPoint,
-          Math.max(1.0, Math.round(Math.exp(0.088 * flyElapsed) * 100) / 100)
-        );
-        arena.currentMultiplier = displayMult;
-        updateBotCashoutsForMultiplier(roundNum, seedHash, displayMult);
-        checkAutoCashoutsAndPoolCap(displayMult);
-
-        const anyRealActive =
-          arena.slots[1].status === "ACTIVE_IN_FLIGHT" || arena.slots[2].status === "ACTIVE_IN_FLIGHT";
-        if (hadRealBetsInRound && !anyRealActive && fallbackBoostedRound !== roundNum && activeCrashPoint < 100.0) {
-          fallbackBoostedRound = roundNum;
-          fallbackBoostedCrash = computeDeterministicBotShowcaseCrash(roundNum, seedHash);
-        }
-      } else {
-        if (crashSettledRound !== roundNum) {
-          crashSettledRound = roundNum;
-          enterCrashedPhase(roundNum, activeCrashPoint, seedHash);
-        }
-      }
-    }
-
-    function tick(now) {
+    function tick() {
       if (getSession().type !== "player") {
         flightLoopHandle = null;
         return;
       }
 
-      if (remoteArena) {
-        driveRemoteArena(remoteArena, now);
-      } else if (cloudReachable && Date.now() < startupGraceUntil) {
-        arena.phase = "WAITING";
-        arena.currentMultiplier = 1.0;
-        arena.countdownSeconds = Math.min(WAITING_DURATION_SEC, Math.max(0, (startupGraceUntil - Date.now()) / 1000));
+      const settings = getSettings();
+      const snap = computeScheduledArenaAt(serverNowMs(), settings);
+      arena.recentRounds = snap.completedHistory;
+
+      if (snap.phase === "WAITING") {
+        if (resetHandledRound !== snap.roundNumber) {
+          resetHandledRound = snap.roundNumber;
+          fetchedLiveBetsRound = -1;
+          enterWaitingPhase(snap.roundNumber, snap.crashPoint, snap.seedHash);
+        }
+        arena.countdownSeconds = snap.countdownSeconds;
+      } else if (snap.phase === "FLYING") {
+        if (takeoffHandledRound !== snap.roundNumber) {
+          takeoffHandledRound = snap.roundNumber;
+          enterFlyingPhase(snap.roundNumber, snap.crashPoint, snap.seedHash);
+          const hasUserBetInRound =
+            arena.slots[1].status === "ACTIVE_IN_FLIGHT" || arena.slots[2].status === "ACTIVE_IN_FLIGHT";
+          if (hasUserBetInRound) {
+            fetchCurrentRoundLiveBets(snap.roundNumber);
+          }
+        }
+        arena.flightElapsedSec = snap.flightElapsedSec;
+        arena.currentMultiplier = snap.currentMultiplier;
+        updateBotCashoutsForMultiplier(snap.roundNumber, snap.seedHash, snap.currentMultiplier);
+        checkAutoCashoutsAndPoolCap(snap.currentMultiplier);
       } else {
-        driveFallbackArena();
+        if (crashSettledRound !== snap.roundNumber) {
+          crashSettledRound = snap.roundNumber;
+          enterCrashedPhase(snap.roundNumber, snap.crashPoint, snap.seedHash);
+          const hadAnyBetInRound =
+            arena.slots[1].status === "CASHED_OUT" ||
+            arena.slots[1].status === "LOST" ||
+            arena.slots[2].status === "CASHED_OUT" ||
+            arena.slots[2].status === "LOST";
+          if (hadAnyBetInRound) {
+            const realPlayers = arena.livePlayers.filter((p) => !p.isBot);
+            const user = getCurrentUser();
+            const roundRecord = {
+              id: snap.roundNumber,
+              createdByUserId: user ? user.userId : "web",
+              roundNumber: snap.roundNumber,
+              crashMultiplier: snap.crashPoint,
+              serverSeedHash: snap.seedHash,
+              totalPlayers: realPlayers.length,
+              totalBetVolume: realPlayers.reduce((s, p) => s + (p.betAmount || 0), 0),
+              totalPayoutVolume: realPlayers.reduce((s, p) => s + (p.payoutAmount || 0), 0),
+              createdAt: serverNowMs(),
+            };
+            fsSetDoc(`rounds/${snap.roundNumber}`, roundRecord).catch(() => {});
+          }
+        }
       }
 
       if (currentRoute === "game") {
@@ -2328,11 +2189,10 @@
         }
       }
       if (!cloudSaved) {
-        const msg =
-          lastErr && lastErr.message === "PERMISSION_DENIED"
-            ? "Firestore permission denied. Contact Admin."
-            : "Slow or unstable internet: request could not reach Admin. Please try again.";
-        showToast(msg, "error");
+        showToast(
+          formatCloudError(lastErr, "Slow or unstable internet: request could not reach Admin. Please try again."),
+          "error"
+        );
         return;
       }
 
@@ -2457,7 +2317,12 @@
       updatedAt: Date.now(),
     }));
     if (updated) {
-      await syncUserToCloud(updated, ["displayName", "passwordHash", "updatedAt"]);
+      try {
+        await syncUserToCloud(updated, ["displayName", "passwordHash", "updatedAt"]);
+      } catch (err) {
+        showToast(formatCloudError(err, "Saved locally, but cloud sync failed."), "error");
+        return;
+      }
     }
     document.getElementById("profile-pin-input").value = "";
     showToast("Profile & password settings saved.", "success");
@@ -2467,10 +2332,31 @@
   // --- Admin Panel ---
   async function fetchAdminTransactionsOrdered() {
     try {
-      return await fsListCollectionOrdered("wallet_transactions", "createdAt", 250, 9000);
-    } catch (_) {
-      return await fsListCollection("wallet_transactions", 300, 9000);
+      return await fsListCollectionOrdered("wallet_transactions", "createdAt", 80, 9000);
+    } catch (err) {
+      if (err && (err.message === "QUOTA_EXCEEDED" || err.message === "PERMISSION_DENIED")) {
+        throw err;
+      }
+      return await fsListCollection("wallet_transactions", 80, 9000);
     }
+  }
+
+  async function syncAdminRequestsOnly(options = {}) {
+    if (adminPollInFlight) return;
+    adminPollInFlight = true;
+    const isBackground = Boolean(options.background);
+    try {
+      const txs = await fetchAdminTransactionsOrdered();
+      if (txs) {
+        adminSyncError = null;
+        saveTransactions([...txs].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)));
+      }
+    } catch (err) {
+      adminSyncError = formatCloudError(err, "Failed to refresh requests.");
+    } finally {
+      adminPollInFlight = false;
+    }
+    renderAdminPanel({ preserveFocusedInputs: isBackground });
   }
 
   async function syncAndRenderAdminPanel(options = {}) {
@@ -2479,10 +2365,10 @@
     const isBackground = Boolean(options.background);
     try {
       const [usersRes, txsRes, betsRes, roundsRes] = await Promise.allSettled([
-        fsListCollection("users", 250, 9000),
+        fsListCollection("users", 80, 9000),
         fetchAdminTransactionsOrdered(),
-        fsListCollection("bets", 250, 9000),
-        fsListCollection("rounds", 120, 9000),
+        fsListCollectionOrdered("bets", "createdAt", 60, 9000).catch(() => fsListCollection("bets", 60, 9000)),
+        fsListCollectionOrdered("rounds", "roundNumber", 40, 9000).catch(() => fsListCollection("rounds", 40, 9000)),
       ]);
       if (usersRes.status === "fulfilled" && usersRes.value) {
         saveUsers(usersRes.value);
@@ -2497,8 +2383,14 @@
       if (roundsRes.status === "fulfilled" && roundsRes.value) {
         saveRounds([...roundsRes.value].sort((a, b) => (b.roundNumber || 0) - (a.roundNumber || 0)));
       }
+      const failedReason =
+        (txsRes.status === "rejected" && txsRes.reason) ||
+        (usersRes.status === "rejected" && usersRes.reason) ||
+        null;
+      adminSyncError = failedReason ? formatCloudError(failedReason, "Failed to sync Admin data.") : null;
       await syncSettingsFromCloud();
-    } catch (_) {
+    } catch (err) {
+      adminSyncError = formatCloudError(err, "Failed to sync Admin data.");
     } finally {
       adminPollInFlight = false;
     }
@@ -2530,6 +2422,13 @@
       return;
     }
 
+    const syncBannerHtml = adminSyncError
+      ? `<div class="card" style="border: 1px solid #ef4444; background: rgba(239, 68, 68, 0.12); margin-bottom: 12px;">
+          <strong class="text-red">Cloud Sync Alert</strong>
+          <p class="subtext" style="margin: 6px 0 0; color: #f8fafc;">${escapeHtml(adminSyncError)}</p>
+        </div>`
+      : "";
+
     if (adminTab === "dashboard") {
       const activeUsers = users.filter((u) => u.accountStatus === "ACTIVE").length;
       const totalWagered = users.reduce((s, u) => s + (u.totalWagered || 0), 0);
@@ -2537,7 +2436,7 @@
       const netHouse = totalWagered - totalWon;
       const winPct = totalWagered > 0 ? (totalWon / totalWagered) * 100 : 100 - settings.houseEdgePercent;
 
-      body.innerHTML = `
+      body.innerHTML = syncBannerHtml + `
         <div class="stats-grid">
           <div class="card metric-box">
             <span class="subtext">Total Bets Placed</span>
@@ -2567,7 +2466,7 @@
         if (adminBetFilter === "WON") return b.outcome === "WON";
         return true;
       });
-      body.innerHTML = `
+      body.innerHTML = syncBannerHtml + `
         <div class="admin-tabs">
           <button type="button" class="filter-chip ${adminBetFilter === "ALL" ? "active" : ""}" data-bet-filter="ALL">All (${bets.length})</button>
           <button type="button" class="filter-chip ${adminBetFilter === "PROFIT" ? "active" : ""}" data-bet-filter="PROFIT">House Profit</button>
@@ -2606,7 +2505,8 @@
       });
     } else if (adminTab === "requests") {
       body.innerHTML =
-        txs.length === 0
+        syncBannerHtml +
+        (txs.length === 0
           ? `<div class="card"><p class="subtext">No deposit or withdrawal requests yet.</p></div>`
           : txs
               .map(
@@ -2632,7 +2532,7 @@
                 }
               </div>`
               )
-              .join("");
+              .join(""));
 
       body.querySelectorAll("[data-tx-approve]").forEach((btn) => {
         btn.addEventListener("click", () => processAdminTx(btn.dataset.txApprove, true));
@@ -2642,7 +2542,8 @@
       });
     } else if (adminTab === "users") {
       body.innerHTML =
-        users.length === 0
+        syncBannerHtml +
+        (users.length === 0
           ? `<div class="card"><p class="subtext">No registered players yet.</p></div>`
           : users
               .map(
@@ -2672,7 +2573,7 @@
                 </div>
               </div>`
               )
-              .join("");
+              .join(""));
 
       body.querySelectorAll("[data-credit]").forEach((btn) => {
         btn.addEventListener("click", () => adjustUserBalance(btn.dataset.credit, 1000));
@@ -2697,7 +2598,8 @@
       });
     } else if (adminTab === "rounds") {
       body.innerHTML =
-        rounds.length === 0
+        syncBannerHtml +
+        (rounds.length === 0
           ? `<div class="card"><p class="subtext">No completed rounds recorded yet.</p></div>`
           : rounds
               .slice(0, 60)
@@ -2718,7 +2620,7 @@
                 </div>
               </div>`
               )
-              .join("");
+              .join(""));
     } else if (adminTab === "settings") {
       body.innerHTML = `
         <form id="admin-settings-form" class="card stack-form">
@@ -2795,14 +2697,11 @@
           adminPinHash: nextAdminHash,
         });
         try {
-          await fsSetDoc("game_settings/config", saved);
-          await fsSetDoc(`game_settings/${encodeURIComponent("Aviator Crash")}`, {
-            liveMaintenanceEnabled: false,
-            maintenanceMode: false,
-            maintenance_mode: false,
-            updatedAt: saved.updatedAt,
-          });
-        } catch (_) {}
+          await fsSetDoc("game_settings/config", saved, {}, 10000);
+        } catch (err) {
+          showToast(formatCloudError(err, "Failed to save settings to cloud."), "error");
+          return;
+        }
         showToast("Settings & bKash/Nagad numbers saved.", "success");
         renderAdminPanel();
       });
@@ -2816,59 +2715,119 @@
       showToast("Transaction is already processed.", "error");
       return;
     }
-    const users = getUsers();
-    const user = users.find((u) => u.userId === tx.userId);
-    if (approve) {
-      if (!user) {
-        showToast("User account not found.", "error");
-        return;
-      }
-      const delta = tx.type === "DEPOSIT" ? tx.amount : tx.type === "WITHDRAWAL" ? -tx.amount : 0;
-      if (user.virtualBalance + delta < 0) {
-        showToast("Insufficient user balance for withdrawal approval.", "error");
-        return;
-      }
-      user.virtualBalance = Math.min(1000000000, user.virtualBalance + delta);
-      user.updatedAt = Date.now();
-      saveUsers(users);
-      tx.status = "APPROVED";
-      tx.adminNote = "Approved by Admin";
-      syncUserToCloud(user, ["virtualBalance", "updatedAt"]);
-    } else {
-      tx.status = "REJECTED";
-      tx.adminNote = "Rejected by Admin";
-    }
-    tx.updatedAt = Date.now();
-    saveTransactions(txs);
+
+    const now = Date.now();
     try {
-      await fsSetDoc(`wallet_transactions/${tx.id}`, tx, { mergeFields: ["status", "adminNote", "updatedAt"] });
-    } catch (_) {}
-    showToast(approve ? "Transaction approved and balance updated." : "Transaction rejected.", "success");
-    renderAdminPanel();
+      if (approve) {
+        const users = getUsers();
+        let user = users.find((u) => u.userId === tx.userId);
+        if (!user) {
+          user = await fsGetDoc(`users/${tx.userId}`, 9000);
+          if (user) upsertUserCache(user);
+        }
+        if (!user) {
+          showToast("User account not found in Firestore.", "error");
+          return;
+        }
+        const delta = tx.type === "DEPOSIT" ? tx.amount : tx.type === "WITHDRAWAL" ? -tx.amount : 0;
+        const freshRemoteUser = await fsGetDoc(`users/${tx.userId}`, 9000).catch(() => null);
+        const baseBalance = freshRemoteUser ? Number(freshRemoteUser.virtualBalance || 0) : Number(user.virtualBalance || 0);
+        if (baseBalance + delta < 0) {
+          showToast("Insufficient user balance for withdrawal approval.", "error");
+          return;
+        }
+        const nextBalance = Math.min(1000000000, baseBalance + delta);
+        const updatedUser = { ...(freshRemoteUser || user), virtualBalance: nextBalance, updatedAt: now };
+
+        await syncUserToCloud(updatedUser, ["virtualBalance", "updatedAt"]);
+        await fsSetDoc(
+          `wallet_transactions/${tx.id}`,
+          { status: "APPROVED", adminNote: "Approved by Admin", updatedAt: now },
+          { mergeFields: ["status", "adminNote", "updatedAt"] },
+          10000
+        );
+
+        upsertUserCache(updatedUser);
+        tx.status = "APPROVED";
+        tx.adminNote = "Approved by Admin";
+      } else {
+        await fsSetDoc(
+          `wallet_transactions/${tx.id}`,
+          { status: "REJECTED", adminNote: "Rejected by Admin", updatedAt: now },
+          { mergeFields: ["status", "adminNote", "updatedAt"] },
+          10000
+        );
+        tx.status = "REJECTED";
+        tx.adminNote = "Rejected by Admin";
+      }
+      tx.updatedAt = now;
+      saveTransactions(txs);
+      showToast(approve ? "Transaction approved and balance updated." : "Transaction rejected.", "success");
+      renderAdminPanel();
+    } catch (err) {
+      showToast(formatCloudError(err, "Failed to update Firestore. Check internet or Firebase quota."), "error");
+    }
   }
 
   async function adjustUserBalance(userId, delta) {
     const users = getUsers();
-    const user = users.find((u) => u.userId === userId);
+    let user = users.find((u) => u.userId === userId);
     if (!user) return;
-    user.virtualBalance = Math.max(0, Math.min(1000000000, user.virtualBalance + delta));
-    user.updatedAt = Date.now();
-    saveUsers(users);
-    await syncUserToCloud(user, ["virtualBalance", "updatedAt"]);
-    showToast(`Updated ${user.displayName}'s balance.`, "success");
-    renderAdminPanel();
+    const now = Date.now();
+    try {
+      const freshRemote = await fsGetDoc(`users/${user.userId}`, 9000).catch(() => null);
+      const baseBalance = freshRemote ? Number(freshRemote.virtualBalance || 0) : Number(user.virtualBalance || 0);
+      const nextBalance = Math.max(0, Math.min(1000000000, baseBalance + delta));
+      const updatedUser = { ...(freshRemote || user), virtualBalance: nextBalance, updatedAt: now };
+
+      const txIdNum = now * 100 + Math.floor(Math.random() * 100);
+      const txRecord = {
+        id: txIdNum,
+        userId: updatedUser.userId,
+        userName: updatedUser.displayName,
+        type: delta >= 0 ? "ADMIN_CREDIT" : "ADMIN_DEBIT",
+        amount: Math.max(10, Math.abs(nextBalance - baseBalance)),
+        method: "Admin Adjustment",
+        accountNumber: "",
+        transactionId: "",
+        referenceNote: "Admin balance update",
+        status: "APPROVED",
+        adminNote: "Processed by Admin",
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      await syncUserToCloud(updatedUser, ["virtualBalance", "updatedAt"]);
+      await fsSetDoc(`wallet_transactions/${txIdNum}`, txRecord, {}, 10000);
+
+      upsertUserCache(updatedUser);
+      const txs = getTransactions();
+      txs.unshift(txRecord);
+      saveTransactions(txs);
+
+      showToast(`Updated ${updatedUser.displayName}'s balance.`, "success");
+      renderAdminPanel();
+    } catch (err) {
+      showToast(formatCloudError(err, "Could not deliver balance to cloud. Check internet or Firebase quota."), "error");
+    }
   }
 
   async function toggleUserStatus(userId) {
     const users = getUsers();
     const user = users.find((u) => u.userId === userId);
     if (!user) return;
-    user.accountStatus = user.accountStatus === "ACTIVE" ? "SUSPENDED" : "ACTIVE";
-    user.updatedAt = Date.now();
-    saveUsers(users);
-    await syncUserToCloud(user, ["accountStatus", "updatedAt"]);
-    showToast(`${user.displayName} is now ${user.accountStatus}.`, "success");
-    renderAdminPanel();
+    const nextStatus = user.accountStatus === "ACTIVE" ? "SUSPENDED" : "ACTIVE";
+    const now = Date.now();
+    try {
+      await syncUserToCloud({ ...user, accountStatus: nextStatus, updatedAt: now }, ["accountStatus", "updatedAt"]);
+      user.accountStatus = nextStatus;
+      user.updatedAt = now;
+      saveUsers(users);
+      showToast(`${user.displayName} is now ${user.accountStatus}.`, "success");
+      renderAdminPanel();
+    } catch (err) {
+      showToast(formatCloudError(err, "Failed to update user status."), "error");
+    }
   }
 
   // --- Wire UI Events ---
@@ -3027,9 +2986,6 @@
       chip.addEventListener("click", () => {
         adminTab = chip.dataset.adminTab;
         renderAdminPanel();
-        if (adminTab !== "settings") {
-          syncAndRenderAdminPanel({ background: true });
-        }
       });
     });
     const adminRefreshBtn = document.getElementById("admin-refresh-btn");
@@ -3039,7 +2995,11 @@
         adminRefreshBtn.textContent = "Syncing...";
         try {
           await syncAndRenderAdminPanel();
-          showToast("Synced latest requests, users, and bets.", "success");
+          if (adminSyncError) {
+            showToast(adminSyncError, "error");
+          } else {
+            showToast("Synced latest requests, users, and bets.", "success");
+          }
         } finally {
           adminRefreshBtn.disabled = false;
           adminRefreshBtn.textContent = "Refresh";

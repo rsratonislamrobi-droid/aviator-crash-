@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.ReceiptLong
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Tag
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -107,11 +108,16 @@ fun WalletScreen(
     val txState by viewModel.transactionsState.collectAsStateWithLifecycle()
     val settings by viewModel.settingsState.collectAsStateWithLifecycle()
     val isSubmitting by viewModel.isSubmitting.collectAsStateWithLifecycle()
+    val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
     val feedback by viewModel.feedbackMessage.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val clipboardManager = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(Unit) {
+        viewModel.refreshWallet(showToastOnSuccess = false)
+    }
 
     LaunchedEffect(feedback) {
         if (feedback != null) {
@@ -158,17 +164,46 @@ fun WalletScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             item {
-                Text(
-                    text = stringResource(R.string.wallet_title),
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = TextPrimary,
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = stringResource(R.string.wallet_demo_notice),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = TierGold,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.wallet_title),
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = TextPrimary,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = stringResource(R.string.wallet_demo_notice),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TierGold,
+                        )
+                    }
+                    IconButton(
+                        onClick = { viewModel.refreshWallet(showToastOnSuccess = true) },
+                        enabled = !isRefreshing,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("wallet_refresh_button"),
+                    ) {
+                        if (isRefreshing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                color = AviatorGreen,
+                                strokeWidth = 2.dp,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Refresh Wallet",
+                                tint = AviatorGreen,
+                            )
+                        }
+                    }
+                }
             }
 
             // Virtual Balance Summary Card

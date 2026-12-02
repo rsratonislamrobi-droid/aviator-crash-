@@ -32,6 +32,9 @@ class AdminViewModel(
     private val _feedback = MutableStateFlow<String?>(null)
     val feedback: StateFlow<String?> = _feedback.asStateFlow()
 
+    private val _syncError = MutableStateFlow<String?>(null)
+    val syncError: StateFlow<String?> = _syncError.asStateFlow()
+
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
 
@@ -59,6 +62,7 @@ class AdminViewModel(
         },
         _polledUsers,
     ) { streamed, polled ->
+        repository.lastAdminSyncError?.let { _syncError.value = it }
         when {
             streamed.isEmpty() -> polled
             polled.isEmpty() -> streamed
@@ -83,6 +87,7 @@ class AdminViewModel(
         },
         _polledTransactions,
     ) { streamed, polled ->
+        repository.lastAdminSyncError?.let { _syncError.value = it }
         when {
             streamed.isEmpty() -> polled
             polled.isEmpty() -> streamed
@@ -124,12 +129,6 @@ class AdminViewModel(
     init {
         if (repository.isCloudSyncEnabled) {
             refreshAllData(showMessage = false)
-            viewModelScope.launch {
-                while (isActive) {
-                    delay(4500L)
-                    refreshAllDataSilent()
-                }
-            }
         }
     }
 
@@ -150,7 +149,7 @@ class AdminViewModel(
                     _feedback.value = if (ok) {
                         "Synced latest requests, users, and bets."
                     } else {
-                        "Network slow — showing cached data. Tap refresh to retry."
+                        _syncError.value ?: "Network slow — showing cached data. Tap refresh to retry."
                     }
                 }
             } finally {
@@ -176,12 +175,21 @@ class AdminViewModel(
                 if (txs != null) _polledTransactions.value = txs
                 if (rounds != null) _polledRounds.value = rounds
                 if (bets != null) _polledBets.value = bets
-                txs != null || users != null
+
+                if (users != null && txs != null) {
+                    _syncError.value = null
+                    true
+                } else {
+                    _syncError.value = repository.lastAdminSyncError
+                        ?: "Network slow or Firestore unreachable. Tap refresh to retry."
+                    txs != null || users != null
+                }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "refreshAllDataSilent failed", e)
+            _syncError.value = e.localizedMessage
             false
         }
     }

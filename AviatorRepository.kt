@@ -23,7 +23,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.net.HttpURLConnection
+import java.net.URL
 import java.security.SecureRandom
 import java.util.UUID
 import kotlin.coroutines.resume
@@ -46,40 +49,40 @@ class AviatorRepository(
     @Volatile
     private var serverClockOffsetMs: Long = 0L
 
+    @Volatile
+    var lastAdminSyncError: String? = null
+        private set
+
     val isCloudSyncEnabled: Boolean get() = firestore != null
 
     fun currentServerTimeMs(): Long = System.currentTimeMillis() + serverClockOffsetMs
 
+    /**
+     * Calibrates UTC offset via a lightweight read-only HTTP HEAD Date header (0 Firestore reads/writes).
+     */
     suspend fun syncServerClock(probeKey: String = "") {
-        val fs = firestore ?: return
+        if (firestore == null) return
         try {
-            val useUserDoc = probeKey.startsWith("usr_")
-            val ref = if (useUserDoc) {
-                fs.collection(COL_USERS).document(probeKey)
-            } else {
-                fs.collection(COL_LIVE_ARENA).document(DOC_CLOCK_PROBE)
-            }
-            val t0 = System.currentTimeMillis()
-            val wrote = withTimeoutOrNull(8000L) {
-                ref.set(
-                    mapOf("serverClockProbe" to FieldValue.serverTimestamp()),
-                    SetOptions.merge(),
-                ).awaitTask()
-                true
-            } ?: return
-            if (!wrote) return
-            val snap = withTimeoutOrNull(8000L) {
-                try {
-                    ref.get(Source.SERVER).awaitTask()
-                } catch (_: Exception) {
-                    ref.get().awaitTask()
+            withContext(Dispatchers.IO) {
+                val t0 = System.currentTimeMillis()
+                val url = URL("https://firestore.googleapis.com/")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "HEAD"
+                    connectTimeout = 4500
+                    readTimeout = 4500
+                    instanceFollowRedirects = false
                 }
-            }
-            val t1 = System.currentTimeMillis()
-            val serverTs = snap?.getTimestamp("serverClockProbe")?.toDate()?.time
-            if (serverTs != null && (t1 - t0) in 0L..10_000L) {
-                val midpoint = t0 + (t1 - t0) / 2L
-                serverClockOffsetMs = serverTs - midpoint
+                try {
+                    conn.connect()
+                    val serverDateMs = conn.date
+                    val t1 = System.currentTimeMillis()
+                    if (serverDateMs > 0L && (t1 - t0) in 0L..8_000L) {
+                        val midpoint = t0 + (t1 - t0) / 2L
+                        serverClockOffsetMs = serverDateMs - midpoint
+                    }
+                } finally {
+                    conn.disconnect()
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -109,6 +112,7 @@ class AviatorRepository(
         // Check remote Firestore first when available so accounts work across devices.
         var remoteUser: UserProfile? = null
         var remoteChecked = false
+        var remoteErrorMsg: String? = null
         if (firestore != null) {
             try {
                 val querySnap = withTimeoutOrNull(REMOTE_TIMEOUT_MS) {
@@ -124,6 +128,8 @@ class AviatorRepository(
                     if (remoteUser != null) {
                         upsertUserLocal(remoteUser)
                     }
+                } else {
+                    remoteErrorMsg = "Slow or unstable network while checking cloud account."
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -131,9 +137,15 @@ class AviatorRepository(
                 if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
                     return Result.failure(IllegalStateException(PERMISSION_DENIED_MSG))
                 }
-                Log.w(TAG, "Firestore user lookup failed, using local cache", e)
+                if (e.code == FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED) {
+                    remoteErrorMsg = QUOTA_EXCEEDED_MSG
+                } else {
+                    remoteErrorMsg = e.localizedMessage
+                }
+                Log.w(TAG, "Firestore user lookup failed", e)
             } catch (e: Exception) {
-                Log.w(TAG, "Firestore user lookup failed, using local cache", e)
+                remoteErrorMsg = e.localizedMessage
+                Log.w(TAG, "Firestore user lookup failed", e)
             }
         }
 
@@ -143,6 +155,11 @@ class AviatorRepository(
         if (isRegisterMode) {
             if (existing != null) {
                 return Result.failure(IllegalStateException("This phone number is already registered. Please switch to Login."))
+            }
+            if (firestore != null && !remoteChecked) {
+                return Result.failure(
+                    IllegalStateException(remoteErrorMsg ?: "Cannot reach server to verify registration. Check internet and try again.")
+                )
             }
             val safeName = displayNameRaw.trim().ifBlank { "Pilot ${phone.takeLast(4)}" }.take(40)
             if (safeName.length < 2) {
@@ -162,21 +179,22 @@ class AviatorRepository(
             )
             if (firestore != null) {
                 try {
-                    withTimeoutOrNull(REMOTE_TIMEOUT_MS) {
+                    val saved = withTimeoutOrNull(SUBMIT_TIMEOUT_MS) {
                         firestore.collection(COL_USERS)
                             .document(newUser.userId)
                             .set(newUser.toFirestoreMap())
                             .awaitTask()
+                        true
+                    }
+                    if (saved != true) {
+                        return Result.failure(IllegalStateException("Network slow or offline: account could not be saved to server. Please try again."))
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: FirebaseFirestoreException) {
-                    if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-                        return Result.failure(IllegalStateException(PERMISSION_DENIED_MSG))
-                    }
-                    Log.w(TAG, "Firestore register sync deferred", e)
+                    return Result.failure(IllegalStateException(mapFirestoreError(e, "Failed to register account")))
                 } catch (e: Exception) {
-                    Log.w(TAG, "Firestore register sync deferred", e)
+                    return Result.failure(IllegalStateException(e.localizedMessage ?: "Failed to register account"))
                 }
             }
             upsertUserLocal(newUser)
@@ -184,6 +202,9 @@ class AviatorRepository(
         } else {
             val userToVerify = existing ?: if (remoteChecked) null else dao.getUserByPhone(phone)
             if (userToVerify == null) {
+                if (firestore != null && !remoteChecked && remoteErrorMsg != null) {
+                    return Result.failure(IllegalStateException(remoteErrorMsg))
+                }
                 return Result.failure(IllegalStateException("Account not found for this phone number. Please Register first."))
             }
             if (userToVerify.passwordHash != pinHash) {
@@ -200,16 +221,13 @@ class AviatorRepository(
                     withTimeoutOrNull(REMOTE_TIMEOUT_MS) {
                         firestore.collection(COL_USERS)
                             .document(updated.userId)
-                            .set(
-                                mapOf("lastActiveAt" to now, "updatedAt" to now),
-                                SetOptions.merge(),
-                            )
+                            .set(updated.toFirestoreMap(), SetOptions.merge())
                             .awaitTask()
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    Log.w(TAG, "Failed to update lastActiveAt in Firestore", e)
+                    Log.w(TAG, "Failed to update user doc on login", e)
                 }
             }
             return Result.success(updated)
@@ -255,6 +273,7 @@ class AviatorRepository(
         return callbackFlow {
             val registration = fs.collection(COL_BETS)
                 .whereEqualTo("userId", userId)
+                .limit(100)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
                         Log.w(TAG, "observeUserBets listener error", error)
@@ -264,7 +283,7 @@ class AviatorRepository(
                     val list = snapshot?.documents
                         ?.mapNotNull { it.toBetRecordOrNull() }
                         ?.sortedByDescending { it.createdAt }
-                        ?.take(200)
+                        ?.take(100)
                         ?: emptyList()
                     trySend(list)
                 }
@@ -277,6 +296,7 @@ class AviatorRepository(
         return callbackFlow {
             val registration = fs.collection(COL_ROUNDS)
                 .whereEqualTo("createdByUserId", userId)
+                .limit(60)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
                         Log.w(TAG, "observeUserRounds listener error", error)
@@ -286,7 +306,7 @@ class AviatorRepository(
                     val list = snapshot?.documents
                         ?.mapNotNull { it.toGameRoundOrNull() }
                         ?.sortedByDescending { it.createdAt }
-                        ?.take(100)
+                        ?.take(60)
                         ?: emptyList()
                     trySend(list)
                 }
@@ -299,6 +319,7 @@ class AviatorRepository(
         return callbackFlow {
             val registration = fs.collection(COL_TRANSACTIONS)
                 .whereEqualTo("userId", userId)
+                .limit(60)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
                         Log.w(TAG, "observeUserTransactions listener error", error)
@@ -308,11 +329,71 @@ class AviatorRepository(
                     val list = snapshot?.documents
                         ?.mapNotNull { it.toWalletTransactionOrNull() }
                         ?.sortedByDescending { it.createdAt }
-                        ?.take(200)
+                        ?.take(60)
                         ?: emptyList()
+                    syncScope.launch {
+                        list.forEach { tx ->
+                            try {
+                                dao.insertTransaction(tx)
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
                     trySend(list)
                 }
             awaitClose { registration.remove() }
+        }
+    }
+
+    suspend fun refreshUserAndTransactions(userId: String): Result<Unit> {
+        val fs = firestore ?: return Result.success(Unit)
+        return try {
+            val userSnap = withTimeoutOrNull(REMOTE_TIMEOUT_MS) {
+                val ref = fs.collection(COL_USERS).document(userId)
+                try {
+                    ref.get(Source.SERVER).awaitTask()
+                } catch (e: FirebaseFirestoreException) {
+                    if (e.code == FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED ||
+                        e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+                    ) throw e
+                    ref.get().awaitTask()
+                }
+            } ?: return Result.failure(IllegalStateException("Network slow while syncing balance."))
+
+            if (userSnap.exists()) {
+                userSnap.toUserProfileOrNull()?.let { upsertUserLocal(it) }
+            } else {
+                dao.getUserById(userId)?.let { localUser ->
+                    fs.collection(COL_USERS).document(userId).set(localUser.toFirestoreMap()).awaitTask()
+                }
+            }
+
+            val txSnap = withTimeoutOrNull(REMOTE_TIMEOUT_MS) {
+                val query = fs.collection(COL_TRANSACTIONS).whereEqualTo("userId", userId).limit(60)
+                try {
+                    query.get(Source.SERVER).awaitTask()
+                } catch (e: FirebaseFirestoreException) {
+                    if (e.code == FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED ||
+                        e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+                    ) throw e
+                    query.get().awaitTask()
+                }
+            }
+            txSnap?.documents
+                ?.mapNotNull { it.toWalletTransactionOrNull() }
+                ?.forEach { tx ->
+                    try {
+                        dao.insertTransaction(tx)
+                    } catch (_: Exception) {
+                    }
+                }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FirebaseFirestoreException) {
+            Result.failure(IllegalStateException(mapFirestoreError(e, "Failed to sync wallet")))
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException(e.localizedMessage ?: "Failed to sync wallet"))
         }
     }
 
@@ -320,14 +401,16 @@ class AviatorRepository(
         val fs = firestore ?: return dao.observeGameSettings().map { it ?: GameSettings() }
         return callbackFlow {
             val registration = fs.collection(COL_SETTINGS)
+                .document(DOC_CONFIG)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
                         Log.w(TAG, "observeGameSettings listener error", error)
                         syncScope.launch { trySend(dao.getGameSettings() ?: GameSettings()) }
                         return@addSnapshotListener
                     }
-                    val docs = snapshot?.documents.orEmpty().filter { it.exists() }
-                    val parsed = resolveSettingsFromDocs(docs)
+                    val parsed = if (snapshot != null && snapshot.exists()) {
+                        resolveSettingsFromDocs(listOf(snapshot))
+                    } else null
                     if (parsed != null) {
                         syncScope.launch { dao.upsertGameSettings(parsed) }
                         trySend(parsed)
@@ -412,7 +495,7 @@ class AviatorRepository(
         totalWagered: Long,
         totalWon: Long,
     ): Result<Unit> {
-        val existing = fetchUserById(userId)
+        val existing = dao.getUserById(userId) ?: fetchUserById(userId)
             ?: return Result.failure(IllegalStateException("User not found"))
         val now = System.currentTimeMillis()
         val safeBalance = newBalance.coerceIn(0L, 1_000_000_000L)
@@ -554,8 +637,10 @@ class AviatorRepository(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: FirebaseFirestoreException) {
-                    if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-                        return Result.failure(IllegalStateException(PERMISSION_DENIED_MSG))
+                    if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                        e.code == FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED
+                    ) {
+                        return Result.failure(IllegalStateException(mapFirestoreError(e, "Failed to submit request")))
                     }
                     lastError = e
                     Log.w(TAG, "Attempt ${attempt + 1} failed to submit wallet tx to Firestore", e)
@@ -580,12 +665,18 @@ class AviatorRepository(
         val fs = firestore ?: return dao.observeAllUsers()
         return callbackFlow {
             val registration = fs.collection(COL_USERS)
+                .orderBy("lastActiveAt", Query.Direction.DESCENDING)
+                .limit(100)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
                         Log.w(TAG, "observeAllUsers listener error", error)
+                        lastAdminSyncError = (error as? FirebaseFirestoreException)?.let {
+                            mapFirestoreError(it, "Failed to load users")
+                        }
                         syncScope.launch { trySend(dao.observeAllUsers().first()) }
                         return@addSnapshotListener
                     }
+                    lastAdminSyncError = null
                     val list = snapshot?.documents
                         ?.mapNotNull { it.toUserProfileOrNull() }
                         ?.sortedByDescending { it.lastActiveAt }
@@ -604,24 +695,21 @@ class AviatorRepository(
         return callbackFlow {
             val registration = fs.collection(COL_TRANSACTIONS)
                 .orderBy("createdAt", Query.Direction.DESCENDING)
-                .limit(250)
+                .limit(100)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
                         Log.w(TAG, "observeAllTransactions listener error", error)
-                        syncScope.launch {
-                            val fetched = fetchAllTransactionsOnce()
-                            if (fetched != null) {
-                                trySend(fetched)
-                            } else {
-                                trySend(dao.observeAllTransactions().first())
-                            }
+                        lastAdminSyncError = (error as? FirebaseFirestoreException)?.let {
+                            mapFirestoreError(it, "Failed to load requests")
                         }
+                        syncScope.launch { trySend(dao.observeAllTransactions().first()) }
                         return@addSnapshotListener
                     }
+                    lastAdminSyncError = null
                     val list = snapshot?.documents
                         ?.mapNotNull { it.toWalletTransactionOrNull() }
                         ?.sortedByDescending { it.createdAt }
-                        ?.take(250)
+                        ?.take(100)
                         ?: emptyList()
                     syncScope.launch {
                         list.forEach { tx ->
@@ -642,7 +730,7 @@ class AviatorRepository(
         return callbackFlow {
             val registration = fs.collection(COL_ROUNDS)
                 .orderBy("roundNumber", Query.Direction.DESCENDING)
-                .limit(120)
+                .limit(60)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
                         Log.w(TAG, "observeAllRounds listener error", error)
@@ -652,7 +740,7 @@ class AviatorRepository(
                     val list = snapshot?.documents
                         ?.mapNotNull { it.toGameRoundOrNull() }
                         ?.sortedByDescending { it.roundNumber }
-                        ?.take(120)
+                        ?.take(60)
                         ?: emptyList()
                     trySend(list)
                 }
@@ -665,7 +753,7 @@ class AviatorRepository(
         return callbackFlow {
             val registration = fs.collection(COL_BETS)
                 .orderBy("createdAt", Query.Direction.DESCENDING)
-                .limit(200)
+                .limit(100)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
                         Log.w(TAG, "observeAllBets listener error", error)
@@ -675,7 +763,7 @@ class AviatorRepository(
                     val list = snapshot?.documents
                         ?.mapNotNull { it.toBetRecordOrNull() }
                         ?.sortedByDescending { it.createdAt }
-                        ?.take(200)
+                        ?.take(100)
                         ?: emptyList()
                     trySend(list)
                 }
@@ -687,12 +775,19 @@ class AviatorRepository(
         val fs = firestore ?: return null
         return try {
             val snap = withTimeoutOrNull(REMOTE_TIMEOUT_MS) {
+                val ordered = fs.collection(COL_USERS)
+                    .orderBy("lastActiveAt", Query.Direction.DESCENDING)
+                    .limit(100)
                 try {
-                    fs.collection(COL_USERS).get(Source.SERVER).awaitTask()
-                } catch (_: Exception) {
-                    fs.collection(COL_USERS).get().awaitTask()
+                    ordered.get(Source.SERVER).awaitTask()
+                } catch (e: FirebaseFirestoreException) {
+                    if (e.code == FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED ||
+                        e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+                    ) throw e
+                    fs.collection(COL_USERS).limit(100).get().awaitTask()
                 }
             } ?: return null
+            lastAdminSyncError = null
             val list = snap.documents
                 .mapNotNull { it.toUserProfileOrNull() }
                 .sortedByDescending { it.lastActiveAt }
@@ -700,7 +795,12 @@ class AviatorRepository(
             list
         } catch (e: CancellationException) {
             throw e
+        } catch (e: FirebaseFirestoreException) {
+            lastAdminSyncError = mapFirestoreError(e, "Failed to load users")
+            Log.w(TAG, "fetchAllUsersOnce failed", e)
+            null
         } catch (e: Exception) {
+            lastAdminSyncError = e.localizedMessage
             Log.w(TAG, "fetchAllUsersOnce failed", e)
             null
         }
@@ -712,21 +812,25 @@ class AviatorRepository(
             val orderedSnap = withTimeoutOrNull(REMOTE_TIMEOUT_MS) {
                 val query = fs.collection(COL_TRANSACTIONS)
                     .orderBy("createdAt", Query.Direction.DESCENDING)
-                    .limit(250)
+                    .limit(100)
                 try {
                     query.get(Source.SERVER).awaitTask()
-                } catch (_: Exception) {
+                } catch (e: FirebaseFirestoreException) {
+                    if (e.code == FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED ||
+                        e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+                    ) throw e
                     try {
                         query.get().awaitTask()
                     } catch (_: Exception) {
-                        fs.collection(COL_TRANSACTIONS).get(Source.SERVER).awaitTask()
+                        fs.collection(COL_TRANSACTIONS).limit(100).get(Source.SERVER).awaitTask()
                     }
                 }
             } ?: return null
+            lastAdminSyncError = null
             val list = orderedSnap.documents
                 .mapNotNull { it.toWalletTransactionOrNull() }
                 .sortedByDescending { it.createdAt }
-                .take(250)
+                .take(100)
             list.forEach { tx ->
                 try {
                     dao.insertTransaction(tx)
@@ -736,7 +840,12 @@ class AviatorRepository(
             list
         } catch (e: CancellationException) {
             throw e
+        } catch (e: FirebaseFirestoreException) {
+            lastAdminSyncError = mapFirestoreError(e, "Failed to load wallet requests")
+            Log.w(TAG, "fetchAllTransactionsOnce failed", e)
+            null
         } catch (e: Exception) {
+            lastAdminSyncError = e.localizedMessage
             Log.w(TAG, "fetchAllTransactionsOnce failed", e)
             null
         }
@@ -748,17 +857,20 @@ class AviatorRepository(
             val snap = withTimeoutOrNull(REMOTE_TIMEOUT_MS) {
                 val query = fs.collection(COL_ROUNDS)
                     .orderBy("roundNumber", Query.Direction.DESCENDING)
-                    .limit(120)
+                    .limit(60)
                 try {
                     query.get(Source.SERVER).awaitTask()
-                } catch (_: Exception) {
-                    fs.collection(COL_ROUNDS).get().awaitTask()
+                } catch (e: FirebaseFirestoreException) {
+                    if (e.code == FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED ||
+                        e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+                    ) throw e
+                    fs.collection(COL_ROUNDS).limit(60).get().awaitTask()
                 }
             } ?: return null
             snap.documents
                 .mapNotNull { it.toGameRoundOrNull() }
                 .sortedByDescending { it.roundNumber }
-                .take(120)
+                .take(60)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -773,17 +885,20 @@ class AviatorRepository(
             val snap = withTimeoutOrNull(REMOTE_TIMEOUT_MS) {
                 val query = fs.collection(COL_BETS)
                     .orderBy("createdAt", Query.Direction.DESCENDING)
-                    .limit(200)
+                    .limit(100)
                 try {
                     query.get(Source.SERVER).awaitTask()
-                } catch (_: Exception) {
-                    fs.collection(COL_BETS).get().awaitTask()
+                } catch (e: FirebaseFirestoreException) {
+                    if (e.code == FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED ||
+                        e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+                    ) throw e
+                    fs.collection(COL_BETS).limit(100).get().awaitTask()
                 }
             } ?: return null
             snap.documents
                 .mapNotNull { it.toBetRecordOrNull() }
                 .sortedByDescending { it.createdAt }
-                .take(200)
+                .take(100)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -805,46 +920,65 @@ class AviatorRepository(
                 val now = System.currentTimeMillis()
                 val userRef = fs.collection(COL_USERS).document(targetUser.userId)
                 val txRef = fs.collection(COL_TRANSACTIONS).document(txId.toString())
-                fs.runTransaction { tr ->
-                    val userSnap = tr.get(userRef)
-                    val user = userSnap.toUserProfileOrNull()
-                        ?: throw IllegalStateException("User not found")
-                    val newBalance = (user.virtualBalance + delta).coerceIn(0L, 1_000_000_000L)
-                    val actualDelta = newBalance - user.virtualBalance
-                    tr.update(
-                        userRef,
-                        mapOf(
-                            "virtualBalance" to newBalance,
-                            "updatedAt" to now,
-                        ),
-                    )
-                    val txType = if (delta >= 0) WalletTxType.ADMIN_CREDIT else WalletTxType.ADMIN_DEBIT
-                    val record = WalletTransaction(
-                        id = txId,
-                        userId = user.userId,
-                        userName = user.displayName,
-                        type = txType.name,
-                        amount = abs(actualDelta).coerceAtLeast(10L),
-                        method = "Admin Adjustment",
-                        referenceNote = note.trim().ifBlank { "Admin balance update" }.take(200),
-                        status = WalletTxStatus.APPROVED.name,
-                        adminNote = "Processed by Admin",
-                        createdAt = now,
-                        updatedAt = now,
-                    )
-                    tr.set(txRef, record.toFirestoreMap())
-                }.awaitTask()
-                dao.adjustUserBalanceAtomic(targetUser.userId, delta, note)
+                val completed = withTimeoutOrNull(SUBMIT_TIMEOUT_MS) {
+                    fs.runTransaction { tr ->
+                        val userSnap = tr.get(userRef)
+                        val currentBalance = if (userSnap.exists()) {
+                            userSnap.longVal("virtualBalance", targetUser.virtualBalance)
+                        } else {
+                            targetUser.virtualBalance
+                        }
+                        val displayName = if (userSnap.exists()) {
+                            userSnap.getString("displayName")?.takeIf { it.isNotBlank() } ?: targetUser.displayName
+                        } else {
+                            targetUser.displayName
+                        }
+                        val newBalance = (currentBalance + delta).coerceIn(0L, 1_000_000_000L)
+                        val actualDelta = newBalance - currentBalance
+                        if (userSnap.exists()) {
+                            tr.set(
+                                userRef,
+                                mapOf(
+                                    "virtualBalance" to newBalance,
+                                    "updatedAt" to now,
+                                ),
+                                SetOptions.merge(),
+                            )
+                        } else {
+                            tr.set(
+                                userRef,
+                                targetUser.copy(virtualBalance = newBalance, updatedAt = now).toFirestoreMap(),
+                            )
+                        }
+                        val txType = if (delta >= 0) WalletTxType.ADMIN_CREDIT else WalletTxType.ADMIN_DEBIT
+                        val record = WalletTransaction(
+                            id = txId,
+                            userId = targetUser.userId,
+                            userName = displayName,
+                            type = txType.name,
+                            amount = abs(actualDelta).coerceAtLeast(10L),
+                            method = "Admin Adjustment",
+                            referenceNote = note.trim().ifBlank { "Admin balance update" }.take(200),
+                            status = WalletTxStatus.APPROVED.name,
+                            adminNote = "Processed by Admin",
+                            createdAt = now,
+                            updatedAt = now,
+                        )
+                        tr.set(txRef, record.toFirestoreMap())
+                    }.awaitTask()
+                    true
+                }
+                if (completed != true) {
+                    return Result.failure(IllegalStateException("Network slow or timed out while updating balance. Please try again."))
+                }
+                dao.adjustUserBalanceAtomic(targetUser.userId, delta, note, txId)
                 return Result.success(Unit)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: FirebaseFirestoreException) {
-                if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-                    return Result.failure(IllegalStateException(PERMISSION_DENIED_MSG))
-                }
-                return Result.failure(IllegalStateException(e.message ?: "Failed to adjust user balance"))
+                return Result.failure(IllegalStateException(mapFirestoreError(e, "Failed to adjust user balance")))
             } catch (e: Exception) {
-                return Result.failure(IllegalStateException(e.message ?: "Failed to adjust user balance"))
+                return Result.failure(IllegalStateException(e.localizedMessage ?: "Failed to adjust user balance"))
             }
         }
         val ok = dao.adjustUserBalanceAtomic(targetUser.userId, delta, note)
@@ -859,7 +993,7 @@ class AviatorRepository(
         val fs = firestore
         if (fs != null) {
             try {
-                withTimeoutOrNull(REMOTE_TIMEOUT_MS) {
+                val ok = withTimeoutOrNull(REMOTE_TIMEOUT_MS) {
                     fs.collection(COL_USERS)
                         .document(targetUser.userId)
                         .set(
@@ -867,16 +1001,17 @@ class AviatorRepository(
                             SetOptions.merge(),
                         )
                         .awaitTask()
+                    true
+                }
+                if (ok != true) {
+                    return Result.failure(IllegalStateException("Network slow or timed out updating user status."))
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: FirebaseFirestoreException) {
-                if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-                    return Result.failure(IllegalStateException(PERMISSION_DENIED_MSG))
-                }
-                return Result.failure(IllegalStateException(e.message ?: "Failed to update user status"))
+                return Result.failure(IllegalStateException(mapFirestoreError(e, "Failed to update user status")))
             } catch (e: Exception) {
-                return Result.failure(IllegalStateException(e.message ?: "Failed to update user status"))
+                return Result.failure(IllegalStateException(e.localizedMessage ?: "Failed to update user status"))
             }
         }
         val current = dao.getUserById(targetUser.userId)
@@ -897,63 +1032,71 @@ class AviatorRepository(
                 val now = System.currentTimeMillis()
                 val txRef = fs.collection(COL_TRANSACTIONS).document(tx.id.toString())
                 val userRef = fs.collection(COL_USERS).document(tx.userId)
-                fs.runTransaction { tr ->
-                    val txSnap = tr.get(txRef)
-                    val remoteTx = txSnap.toWalletTransactionOrNull()
-                        ?: throw IllegalStateException("Transaction not found")
-                    if (remoteTx.parsedStatus != WalletTxStatus.PENDING) {
-                        throw IllegalStateException("Transaction is already processed")
-                    }
-                    if (approve) {
-                        val userSnap = tr.get(userRef)
-                        val user = userSnap.toUserProfileOrNull()
-                            ?: throw IllegalStateException("User account not found")
-                        val delta = when (remoteTx.parsedType) {
-                            WalletTxType.DEPOSIT -> remoteTx.amount
-                            WalletTxType.WITHDRAWAL -> -remoteTx.amount
-                            else -> 0L
+                val completed = withTimeoutOrNull(SUBMIT_TIMEOUT_MS) {
+                    fs.runTransaction { tr ->
+                        val txSnap = tr.get(txRef)
+                        val remoteTx = txSnap.toWalletTransactionOrNull()
+                            ?: throw IllegalStateException("Transaction not found")
+                        if (remoteTx.parsedStatus != WalletTxStatus.PENDING) {
+                            throw IllegalStateException("Transaction is already processed")
                         }
-                        val nextBalance = user.virtualBalance + delta
-                        if (nextBalance < 0L) {
-                            throw IllegalStateException("Insufficient user balance for withdrawal approval")
+                        if (approve) {
+                            val userSnap = tr.get(userRef)
+                            if (!userSnap.exists()) {
+                                throw IllegalStateException("User account not found in Firestore")
+                            }
+                            val currentBalance = userSnap.longVal("virtualBalance", 0L)
+                            val delta = when (remoteTx.parsedType) {
+                                WalletTxType.DEPOSIT -> remoteTx.amount
+                                WalletTxType.WITHDRAWAL -> -remoteTx.amount
+                                else -> 0L
+                            }
+                            val nextBalance = currentBalance + delta
+                            if (nextBalance < 0L) {
+                                throw IllegalStateException("Insufficient user balance for withdrawal approval")
+                            }
+                            tr.set(
+                                userRef,
+                                mapOf(
+                                    "virtualBalance" to nextBalance.coerceAtMost(1_000_000_000L),
+                                    "updatedAt" to now,
+                                ),
+                                SetOptions.merge(),
+                            )
+                            tr.set(
+                                txRef,
+                                mapOf(
+                                    "status" to WalletTxStatus.APPROVED.name,
+                                    "adminNote" to adminNote.trim().ifBlank { "Approved by Admin" }.take(200),
+                                    "updatedAt" to now,
+                                ),
+                                SetOptions.merge(),
+                            )
+                        } else {
+                            tr.set(
+                                txRef,
+                                mapOf(
+                                    "status" to WalletTxStatus.REJECTED.name,
+                                    "adminNote" to adminNote.trim().ifBlank { "Rejected by Admin" }.take(200),
+                                    "updatedAt" to now,
+                                ),
+                                SetOptions.merge(),
+                            )
                         }
-                        tr.update(
-                            userRef,
-                            mapOf(
-                                "virtualBalance" to nextBalance.coerceAtMost(1_000_000_000L),
-                                "updatedAt" to now,
-                            ),
-                        )
-                        tr.update(
-                            txRef,
-                            mapOf(
-                                "status" to WalletTxStatus.APPROVED.name,
-                                "adminNote" to adminNote.trim().ifBlank { "Approved by Admin" }.take(200),
-                                "updatedAt" to now,
-                            ),
-                        )
-                    } else {
-                        tr.update(
-                            txRef,
-                            mapOf(
-                                "status" to WalletTxStatus.REJECTED.name,
-                                "adminNote" to adminNote.trim().ifBlank { "Rejected by Admin" }.take(200),
-                                "updatedAt" to now,
-                            ),
-                        )
-                    }
-                }.awaitTask()
+                    }.awaitTask()
+                    true
+                }
+                if (completed != true) {
+                    return Result.failure(IllegalStateException("Network slow or timed out while processing request. Please try again."))
+                }
                 dao.processWalletTransactionAtomic(tx.id, approve, adminNote)
                 return Result.success(Unit)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: FirebaseFirestoreException) {
-                if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-                    return Result.failure(IllegalStateException(PERMISSION_DENIED_MSG))
-                }
-                return Result.failure(IllegalStateException(e.message ?: "Failed to process transaction"))
+                return Result.failure(IllegalStateException(mapFirestoreError(e, "Failed to process transaction")))
             } catch (e: Exception) {
-                return Result.failure(IllegalStateException(e.message ?: "Failed to process transaction"))
+                return Result.failure(IllegalStateException(e.localizedMessage ?: "Failed to process transaction"))
             }
         }
         val error = dao.processWalletTransactionAtomic(tx.id, approve, adminNote)
@@ -987,33 +1130,22 @@ class AviatorRepository(
         )
         if (firestore != null) {
             try {
-                withTimeoutOrNull(REMOTE_TIMEOUT_MS) {
+                val ok = withTimeoutOrNull(REMOTE_TIMEOUT_MS) {
                     firestore.collection(COL_SETTINGS)
                         .document(DOC_CONFIG)
                         .set(sanitized.toFirestoreMap())
                         .awaitTask()
-                    firestore.collection(COL_SETTINGS)
-                        .document(DOC_ALT_CONFIG)
-                        .set(
-                            mapOf(
-                                "liveMaintenanceEnabled" to false,
-                                "maintenanceMode" to false,
-                                "maintenance_mode" to false,
-                                "updatedAt" to sanitized.updatedAt,
-                            ),
-                            SetOptions.merge(),
-                        )
-                        .awaitTask()
+                    true
+                }
+                if (ok != true) {
+                    return Result.failure(IllegalStateException("Network slow or timed out saving settings."))
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: FirebaseFirestoreException) {
-                if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-                    return Result.failure(IllegalStateException(PERMISSION_DENIED_MSG))
-                }
-                Log.w(TAG, "Failed to save settings to Firestore", e)
+                return Result.failure(IllegalStateException(mapFirestoreError(e, "Failed to save settings")))
             } catch (e: Exception) {
-                Log.w(TAG, "Failed to save settings to Firestore", e)
+                return Result.failure(IllegalStateException(e.localizedMessage ?: "Failed to save settings"))
             }
         }
         dao.upsertGameSettings(sanitized)
@@ -1108,6 +1240,8 @@ class AviatorRepository(
         val fs = firestore ?: return dao.observeAllRounds()
         return callbackFlow {
             val registration = fs.collection(COL_ROUNDS)
+                .orderBy("roundNumber", Query.Direction.DESCENDING)
+                .limit(24)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
                         Log.w(TAG, "observeRecentGlobalRounds listener error", error)
@@ -1424,14 +1558,15 @@ class AviatorRepository(
         val local = dao.getGameSettings()
         val fs = firestore ?: return local ?: GameSettings()
         try {
-            val querySnap = withTimeoutOrNull(REMOTE_TIMEOUT_MS) {
-                fs.collection(COL_SETTINGS).get().awaitTask()
+            val docSnap = withTimeoutOrNull(REMOTE_TIMEOUT_MS) {
+                fs.collection(COL_SETTINGS).document(DOC_CONFIG).get().awaitTask()
             }
-            val docs = querySnap?.documents.orEmpty().filter { it.exists() }
-            val parsed = resolveSettingsFromDocs(docs)
-            if (parsed != null) {
-                dao.upsertGameSettings(parsed)
-                return parsed
+            if (docSnap != null && docSnap.exists()) {
+                val parsed = resolveSettingsFromDocs(listOf(docSnap))
+                if (parsed != null) {
+                    dao.upsertGameSettings(parsed)
+                    return parsed
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -1442,33 +1577,6 @@ class AviatorRepository(
     }
 
     private fun resolveSettingsFromDocs(docs: List<DocumentSnapshot>): GameSettings? {
-        val fs = firestore
-        if (fs != null) {
-            docs.forEach { doc ->
-                val hasMaint = doc.boolVal("maintenanceMode", "maintenance_mode", "liveMaintenanceEnabled", default = false)
-                val hasStartBal = doc.longVal("demoStartingBalance", 0L) != 0L || doc.longVal("zeroDefaultStartingBalance", 0L) != 0L
-                if (hasMaint || hasStartBal) {
-                    syncScope.launch {
-                        try {
-                            fs.collection(COL_SETTINGS)
-                                .document(doc.id)
-                                .set(
-                                    mapOf(
-                                        "maintenanceMode" to false,
-                                        "maintenance_mode" to false,
-                                        "liveMaintenanceEnabled" to false,
-                                        "demoStartingBalance" to 0L,
-                                        "zeroDefaultStartingBalance" to 0L,
-                                        "updatedAt" to System.currentTimeMillis(),
-                                    ),
-                                    SetOptions.merge(),
-                                )
-                        } catch (_: Exception) {
-                        }
-                    }
-                }
-            }
-        }
         val configDoc = docs.firstOrNull { it.id.trim().equals(DOC_CONFIG, ignoreCase = true) }
         val altDoc = docs.firstOrNull { it.id.trim().equals(DOC_ALT_CONFIG, ignoreCase = true) }
             ?: docs.firstOrNull { it.id != configDoc?.id }
@@ -1515,6 +1623,17 @@ class AviatorRepository(
         return (System.currentTimeMillis() * 100L) + secureRandom.nextInt(100)
     }
 
+    private fun mapFirestoreError(e: FirebaseFirestoreException, fallback: String): String {
+        return when (e.code) {
+            FirebaseFirestoreException.Code.PERMISSION_DENIED -> PERMISSION_DENIED_MSG
+            FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED -> QUOTA_EXCEEDED_MSG
+            FirebaseFirestoreException.Code.UNAVAILABLE,
+            FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ->
+                "Slow or unreachable network. Check internet connection and try again."
+            else -> e.localizedMessage?.takeIf { it.isNotBlank() } ?: fallback
+        }
+    }
+
     private companion object {
         const val TAG = "AviatorRepo"
         const val REMOTE_TIMEOUT_MS = 12000L
@@ -1532,6 +1651,8 @@ class AviatorRepository(
         const val DOC_CLOCK_PROBE = "clock_probe"
         const val PERMISSION_DENIED_MSG =
             "Firestore permission denied on rm-robi-d2a3b. Open Firestore Database → Rules in Firebase Console and publish allow rules."
+        const val QUOTA_EXCEEDED_MSG =
+            "Firebase project rm-robi-d2a3b reached its daily free Spark quota (429 Quota exceeded). Wait for daily reset or upgrade to Blaze plan in Firebase Console."
 
         fun createFirestoreSafe(context: Context): FirebaseFirestore? {
             return try {

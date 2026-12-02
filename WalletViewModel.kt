@@ -66,11 +66,36 @@ class WalletViewModel(
     private val _isSubmitting = MutableStateFlow(false)
     val isSubmitting: StateFlow<Boolean> = _isSubmitting.asStateFlow()
 
+    private val _isRefreshing = MutableStateFlow(false)
+    val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
+
     private val _feedbackMessage = MutableStateFlow<String?>(null)
     val feedbackMessage: StateFlow<String?> = _feedbackMessage.asStateFlow()
 
     fun clearFeedback() {
         _feedbackMessage.value = null
+    }
+
+    fun refreshWallet(showToastOnSuccess: Boolean = false) {
+        if (_isRefreshing.value) return
+        viewModelScope.launch {
+            _isRefreshing.value = true
+            try {
+                val res = repository.refreshUserAndTransactions(currentUserId)
+                res.fold(
+                    onSuccess = {
+                        if (showToastOnSuccess) {
+                            _feedbackMessage.value = "Wallet balance & requests synced."
+                        }
+                    },
+                    onFailure = { err ->
+                        _feedbackMessage.value = err.localizedMessage ?: "Failed to sync wallet."
+                    },
+                )
+            } finally {
+                _isRefreshing.value = false
+            }
+        }
     }
 
     fun submitRequest(

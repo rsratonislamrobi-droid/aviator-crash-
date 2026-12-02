@@ -5,12 +5,13 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AccountStatus
 import com.example.data.AviatorRepository
+import com.example.data.AviatorRoundSchedule
 import com.example.data.BetOutcome
 import com.example.data.BetRecord
 import com.example.data.GameRound
 import com.example.data.GameSettings
-import com.example.data.LiveArenaState
 import com.example.data.LiveBetRecord
+import com.example.data.ScheduledPhase
 import com.example.data.UiState
 import com.example.data.UserProfile
 import com.example.data.formatCredits
@@ -24,8 +25,6 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -33,10 +32,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlin.math.abs
 import kotlin.math.ceil
-import kotlin.math.exp
-import kotlin.math.round
 import kotlin.math.roundToLong
 
 enum class FlightPhase {
@@ -142,44 +138,13 @@ class GameViewModel(
     private val _arenaState = MutableStateFlow(GameArenaUiState())
     val arenaState: StateFlow<GameArenaUiState> = _arenaState.asStateFlow()
 
-    private val _polledLiveArenaState = MutableStateFlow<LiveArenaState?>(null)
-    private val _listenerLastEmitMs = MutableStateFlow(0L)
+    // Subscribe to live_bets ONLY when the user has a bet in the active round (0 reads when idle watching)
+    private val activeBetRoundSubscription = MutableStateFlow(0L)
 
-    private val liveArenaState: StateFlow<LiveArenaState?> = combine(
-        repository.observeLiveArenaState()
-            .map { state ->
-                if (state != null) {
-                    _listenerLastEmitMs.value = System.currentTimeMillis()
-                }
-                state
-            }
-            .catch { error ->
-                if (error is CancellationException) throw error
-                emit(null)
-            },
-        _polledLiveArenaState,
-    ) { streamed, polled ->
-        pickNewerArena(streamed, polled)
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.Eagerly,
-        initialValue = null,
-    )
-
-    private val _polledLiveBets = MutableStateFlow<List<LiveBetRecord>>(emptyList())
-
-    private val remoteLiveBetsState: StateFlow<List<LiveBetRecord>> = liveArenaState
-        .map { it?.roundNumber ?: 0L }
-        .distinctUntilChanged()
+    private val remoteLiveBetsState: StateFlow<List<LiveBetRecord>> = activeBetRoundSubscription
         .flatMapLatest { roundNum ->
             if (roundNum > 0L && repository.isCloudSyncEnabled) {
-                combine(
-                    repository.observeLiveBetsForRound(roundNum),
-                    _polledLiveBets,
-                ) { streamed, polled ->
-                    val filteredPolled = polled.filter { it.roundNumber == roundNum }
-                    if (streamed.isNotEmpty() || filteredPolled.isEmpty()) streamed else filteredPolled
-                }
+                repository.observeLiveBetsForRound(roundNum)
             } else {
                 flowOf(emptyList())
             }
@@ -208,25 +173,12 @@ class GameViewModel(
 
     @Volatile
     private var poolCapForcedCrash: Boolean = false
+    private var forcedCrashRound: Long = -1L
+    private var forcedCrashMult: Double = 0.0
 
-    @Volatile
-    private var localPhaseStartMs: Long = System.currentTimeMillis()
-
-    private var lastPhaseKey: String? = null
     private var resetHandledRound: Long = -1L
     private var takeoffHandledRound: Long = -1L
     private var crashSettledRound: Long = -1L
-    private var lastTransitionKey: String? = null
-    private var lastTransitionAttemptAtMs: Long = 0L
-    private var lastInitAttemptAtMs: Long = 0L
-    private var lastActivePollAtMs: Long = 0L
-    private var activePollInFlight: Boolean = false
-    private val startupGraceUntilMs: Long = System.currentTimeMillis() + 4500L
-    private var botExtensionAttemptedRound: Long = -1L
-    private var botExtensionPendingUntilMs: Long = 0L
-    private var hadRealBetsInRound: Boolean = false
-    private var fallbackBoostedRound: Long = -1L
-    private var fallbackBoostedCrash: Double = 0.0
 
     private var cachedBotKey: String = ""
     private var cachedBotPlayers: List<LivePlayerEntry> = emptyList()
@@ -242,23 +194,6 @@ class GameViewModel(
         }
 
         viewModelScope.launch {
-            repository.observeRecentGlobalRounds()
-                .catch { error ->
-                    if (error is CancellationException) throw error
-                }
-                .collect { rounds ->
-                    _arenaState.update { state ->
-                        state.copy(
-                            recentRounds = rounds
-                                .sortedByDescending { it.roundNumber }
-                                .take(24)
-                                .map { RoundHistoryPill(it.roundNumber, it.crashMultiplier, it.serverSeedHash) }
-                        )
-                    }
-                }
-        }
-
-        viewModelScope.launch {
             remoteLiveBetsState.collect { bets ->
                 syncMergedLivePlayers(bets)
             }
@@ -267,21 +202,7 @@ class GameViewModel(
         if (repository.isCloudSyncEnabled) {
             viewModelScope.launch {
                 repository.syncServerClock(currentUserId)
-                val settings = settingsState.value
-                lastInitAttemptAtMs = System.currentTimeMillis()
-                val snapshot = repository.fetchLiveArenaSnapshotOnce()
-                if (snapshot != null) {
-                    _polledLiveArenaState.value = snapshot
-                } else {
-                    repository.ensureLiveArenaInitialized(settings.houseEdgePercent, settings.maxMultiplier)
-                    repository.fetchLiveArenaSnapshotOnce()?.let { _polledLiveArenaState.value = it }
-                }
-            }
-            viewModelScope.launch {
-                while (isActive) {
-                    delay(45_000L)
-                    repository.syncServerClock(currentUserId)
-                }
+                repository.refreshUserAndTransactions(currentUserId)
             }
         }
 
@@ -379,6 +300,8 @@ class GameViewModel(
 
         val betId = "${targetRoundNumber}_${currentUserId}_$slotIndex"
         val autoTarget = if (slot.autoCashoutEnabled) slot.autoCashoutTarget else 999.0
+
+        activeBetRoundSubscription.value = targetRoundNumber
 
         _arenaState.update { cur ->
             val updatedSlot = (if (slotIndex == 1) cur.slot1 else cur.slot2).copy(
@@ -504,6 +427,8 @@ class GameViewModel(
             (alreadyPaidReal + payout) > currentRoundPayoutCap
         ) {
             poolCapForcedCrash = true
+            forcedCrashRound = roundNum
+            forcedCrashMult = multiplier
             return
         }
 
@@ -540,6 +465,8 @@ class GameViewModel(
             (alreadyPaidReal + payout) >= currentRoundPayoutCap
         ) {
             poolCapForcedCrash = true
+            forcedCrashRound = roundNum
+            forcedCrashMult = multiplier
         }
 
         val crashPoint = state.crashPoint
@@ -583,80 +510,85 @@ class GameViewModel(
         }
     }
 
-    private fun pickNewerArena(a: LiveArenaState?, b: LiveArenaState?): LiveArenaState? {
-        if (a == null) return b
-        if (b == null) return a
-        if (a.roundNumber != b.roundNumber) return if (a.roundNumber > b.roundNumber) a else b
-        fun phaseRank(p: String): Int = when (p) {
-            "WAITING" -> 0
-            "FLYING" -> 1
-            else -> 2
-        }
-        val ra = phaseRank(a.phase)
-        val rb = phaseRank(b.phase)
-        if (ra != rb) return if (ra > rb) a else b
-        if (a.targetCrashMultiplier != b.targetCrashMultiplier) {
-            return if (a.targetCrashMultiplier > b.targetCrashMultiplier) a else b
-        }
-        return if (a.updatedAt >= b.updatedAt) a else b
-    }
-
-    private fun triggerActiveCloudPollIfNeeded(nowWallMs: Long, minIntervalMs: Long) {
-        if (!repository.isCloudSyncEnabled || activePollInFlight) return
-        if (nowWallMs - lastActivePollAtMs < minIntervalMs) return
-        lastActivePollAtMs = nowWallMs
-        activePollInFlight = true
-        viewModelScope.launch {
-            try {
-                val fresh = repository.fetchLiveArenaSnapshotOnce()
-                if (fresh != null) {
-                    _polledLiveArenaState.value = pickNewerArena(_polledLiveArenaState.value, fresh)
-                    val bets = repository.fetchLiveBetsOnce(fresh.roundNumber)
-                    if (bets != null) {
-                        _polledLiveBets.value = bets
-                    }
-                }
-            } finally {
-                activePollInFlight = false
-            }
-        }
-    }
-
     private fun startSharedFlightLoop() {
         viewModelScope.launch {
             while (isActive) {
                 val settings = settingsState.value
-                val remote = liveArenaState.value
-                val wallNowMs = System.currentTimeMillis()
+                val serverNowMs = repository.currentServerTimeMs()
+                val snap = AviatorRoundSchedule.computeAt(
+                    serverNowMs = serverNowMs,
+                    houseEdgePercent = settings.houseEdgePercent,
+                    maxMultiplier = settings.maxMultiplier,
+                )
+                val pills = snap.completedHistory.map {
+                    RoundHistoryPill(it.roundNumber, it.crashMultiplier, it.seedHash)
+                }
 
-                if (remote != null) {
-                    driveSynchronizedRound(remote, settings)
-                    // Keep listener backed up by a light heartbeat poll every 3s if stream stalls across Wi-Fi/Mobile Data switch
-                    if (wallNowMs - _listenerLastEmitMs.value >= 3000L) {
-                        triggerActiveCloudPollIfNeeded(wallNowMs, 2500L)
+                // If pool cap forced a crash for remaining uncashed real bets in this round, settle cleanly
+                val poolForcedHere = forcedCrashRound == snap.roundNumber && poolCapForcedCrash
+
+                when {
+                    snap.phase == ScheduledPhase.WAITING -> {
+                        if (resetHandledRound != snap.roundNumber) {
+                            resetHandledRound = snap.roundNumber
+                            handleEnterWaitingPhase(snap.roundNumber, snap.crashPoint, snap.seedHash, pills)
+                        }
+                        _arenaState.update { state ->
+                            state.copy(
+                                phase = FlightPhase.WAITING,
+                                roundNumber = snap.roundNumber,
+                                countdownSeconds = snap.countdownSeconds,
+                                currentMultiplier = 1.00,
+                                crashPoint = snap.crashPoint,
+                                flightElapsedSec = 0.0,
+                                currentSeedHash = snap.seedHash,
+                                recentRounds = pills,
+                            )
+                        }
                     }
-                } else {
-                    if (repository.isCloudSyncEnabled) {
-                        triggerActiveCloudPollIfNeeded(wallNowMs, 1200L)
-                        if (wallNowMs - lastInitAttemptAtMs >= 3000L) {
-                            lastInitAttemptAtMs = wallNowMs
-                            launch {
-                                repository.ensureLiveArenaInitialized(settings.houseEdgePercent, settings.maxMultiplier)
-                            }
+
+                    snap.phase == ScheduledPhase.FLYING && !poolForcedHere -> {
+                        if (takeoffHandledRound != snap.roundNumber) {
+                            takeoffHandledRound = snap.roundNumber
+                            handleEnterFlyingPhase(snap.roundNumber, snap.crashPoint, snap.seedHash, settings, pills)
                         }
-                        if (wallNowMs < startupGraceUntilMs) {
-                            _arenaState.update { state ->
-                                state.copy(
-                                    phase = FlightPhase.WAITING,
-                                    countdownSeconds = ((startupGraceUntilMs - wallNowMs).coerceAtLeast(0L) / 1000.0).coerceAtMost(WAITING_DURATION_SEC),
-                                    currentMultiplier = 1.00,
-                                )
-                            }
+
+                        _arenaState.update { state ->
+                            state.copy(
+                                phase = FlightPhase.FLYING,
+                                roundNumber = snap.roundNumber,
+                                currentMultiplier = snap.currentMultiplier,
+                                crashPoint = snap.crashPoint,
+                                flightElapsedSec = snap.flightElapsedSec,
+                                currentSeedHash = snap.seedHash,
+                                recentRounds = pills,
+                            )
+                        }
+
+                        updateBotCashoutsForMultiplier(snap.roundNumber, snap.seedHash, snap.currentMultiplier)
+                        checkAutoCashouts()
+                        checkPoolCapTrigger(snap.roundNumber, snap.currentMultiplier)
+                    }
+
+                    else -> {
+                        val finalCrash = if (poolForcedHere && forcedCrashMult >= 1.0) {
+                            forcedCrashMult
                         } else {
-                            driveDeterministicFallbackRound(settings)
+                            snap.crashPoint
                         }
-                    } else {
-                        driveDeterministicFallbackRound(settings)
+                        if (crashSettledRound != snap.roundNumber) {
+                            crashSettledRound = snap.roundNumber
+                            handleEnterCrashedPhase(snap.roundNumber, finalCrash, snap.seedHash, pills)
+                        }
+                        _arenaState.update { state ->
+                            state.copy(
+                                phase = FlightPhase.CRASHED,
+                                roundNumber = snap.roundNumber,
+                                currentMultiplier = finalCrash,
+                                crashPoint = finalCrash,
+                                currentSeedHash = snap.seedHash,
+                            )
+                        }
                     }
                 }
 
@@ -665,244 +597,22 @@ class GameViewModel(
         }
     }
 
-    private fun driveSynchronizedRound(remote: LiveArenaState, settings: GameSettings) {
-        val phaseKey = "${remote.roundNumber}:${remote.phase}"
-        val serverNowMs = repository.currentServerTimeMs()
-        val wallNowMs = System.currentTimeMillis()
+    private fun handleEnterWaitingPhase(
+        roundNum: Long,
+        crashPoint: Double,
+        seedHash: String,
+        historyPills: List<RoundHistoryPill>,
+    ) {
+        poolCapForcedCrash = false
+        forcedCrashRound = -1L
+        forcedCrashMult = 0.0
 
-        if (lastPhaseKey != phaseKey) {
-            lastPhaseKey = phaseKey
-            val skewDiff = serverNowMs - remote.phaseStartedAtMs
-            localPhaseStartMs = if (skewDiff in -2_000L..120_000L) {
-                remote.phaseStartedAtMs.coerceAtMost(serverNowMs)
-            } else {
-                serverNowMs
-            }
-        }
+        val cur = _arenaState.value
+        val hasQueuedForRound =
+            (cur.slot1.status == SlotStatus.QUEUED_NEXT_ROUND && cur.slot1.queuedForRoundNumber == roundNum) ||
+                (cur.slot2.status == SlotStatus.QUEUED_NEXT_ROUND && cur.slot2.queuedForRoundNumber == roundNum)
+        activeBetRoundSubscription.value = if (hasQueuedForRound) roundNum else 0L
 
-        val elapsedSec = ((serverNowMs - localPhaseStartMs).coerceAtLeast(0L)) / 1000.0
-
-        when (remote.phase) {
-            "WAITING" -> {
-                if (resetHandledRound != remote.roundNumber) {
-                    resetHandledRound = remote.roundNumber
-                    handleEnterWaitingPhase(remote.roundNumber, remote.targetCrashMultiplier, remote.serverSeedHash)
-                }
-
-                val remaining = (WAITING_DURATION_SEC - elapsedSec).coerceAtLeast(0.0)
-                _arenaState.update { state ->
-                    state.copy(
-                        phase = FlightPhase.WAITING,
-                        roundNumber = remote.roundNumber,
-                        countdownSeconds = remaining,
-                        currentMultiplier = 1.00,
-                        crashPoint = remote.targetCrashMultiplier,
-                        flightElapsedSec = 0.0,
-                        currentSeedHash = remote.serverSeedHash,
-                    )
-                }
-
-                if (remaining <= 0.0) {
-                    if (canAttemptTransition("FLYING:${remote.roundNumber}", serverNowMs)) {
-                        viewModelScope.launch {
-                            repository.advanceLiveArenaToFlying(
-                                expectedRound = remote.roundNumber,
-                                houseEdgePercent = settings.houseEdgePercent,
-                                maxMultiplier = settings.maxMultiplier,
-                            )
-                            repository.fetchLiveArenaSnapshotOnce()?.let {
-                                _polledLiveArenaState.value = pickNewerArena(_polledLiveArenaState.value, it)
-                            }
-                        }
-                    }
-                    if (elapsedSec > WAITING_DURATION_SEC + 1.5) {
-                        triggerActiveCloudPollIfNeeded(wallNowMs, 1500L)
-                    }
-                }
-            }
-
-            "FLYING" -> {
-                if (takeoffHandledRound != remote.roundNumber) {
-                    takeoffHandledRound = remote.roundNumber
-                    handleEnterFlyingPhase(remote.roundNumber, remote.targetCrashMultiplier, remote.serverSeedHash, settings)
-                }
-
-                val rawMultiplier = exp(0.088 * elapsedSec)
-                val displayMult = ((rawMultiplier * 100.0).roundToLong() / 100.0)
-                    .coerceAtLeast(1.00)
-                    .coerceAtMost(remote.targetCrashMultiplier)
-
-                _arenaState.update { state ->
-                    state.copy(
-                        phase = FlightPhase.FLYING,
-                        roundNumber = remote.roundNumber,
-                        currentMultiplier = displayMult,
-                        crashPoint = remote.targetCrashMultiplier,
-                        flightElapsedSec = elapsedSec,
-                        currentSeedHash = remote.serverSeedHash,
-                    )
-                }
-
-                updateBotCashoutsForMultiplier(remote.roundNumber, remote.serverSeedHash, displayMult)
-                checkAutoCashouts()
-                maybeExtendFlightForBots(remote, serverNowMs)
-
-                val crashMult = computeCrashTriggerIfReached(displayMult, remote.targetCrashMultiplier, serverNowMs)
-                if (crashMult != null) {
-                    if (canAttemptTransition("CRASH:${remote.roundNumber}", serverNowMs)) {
-                        val realPlayersSnapshot = _arenaState.value.livePlayers.filter { !it.isBot }
-                        viewModelScope.launch {
-                            repository.advanceLiveArenaToCrashed(
-                                expectedRound = remote.roundNumber,
-                                crashMultiplier = crashMult,
-                                createdByUserId = currentUserId,
-                                totalPlayers = realPlayersSnapshot.size.toLong(),
-                                totalBetVolume = realPlayersSnapshot.sumOf { it.betAmount },
-                                totalPayoutVolume = realPlayersSnapshot.sumOf { it.payoutAmount },
-                            )
-                            repository.fetchLiveArenaSnapshotOnce()?.let {
-                                _polledLiveArenaState.value = pickNewerArena(_polledLiveArenaState.value, it)
-                            }
-                        }
-                    }
-                    triggerActiveCloudPollIfNeeded(wallNowMs, 1500L)
-                }
-            }
-
-            else -> { // CRASHED
-                val finalCrash = if (remote.actualCrashMultiplier >= 1.00) {
-                    remote.actualCrashMultiplier
-                } else {
-                    remote.targetCrashMultiplier
-                }
-                if (crashSettledRound != remote.roundNumber) {
-                    crashSettledRound = remote.roundNumber
-                    handleEnterCrashedPhase(remote.roundNumber, finalCrash, remote.serverSeedHash)
-                }
-
-                _arenaState.update { state ->
-                    state.copy(
-                        phase = FlightPhase.CRASHED,
-                        roundNumber = remote.roundNumber,
-                        currentMultiplier = finalCrash,
-                        crashPoint = finalCrash,
-                        currentSeedHash = remote.serverSeedHash,
-                    )
-                }
-
-                if (elapsedSec >= CRASHED_DURATION_SEC) {
-                    if (canAttemptTransition("NEXT:${remote.roundNumber}", serverNowMs)) {
-                        viewModelScope.launch {
-                            repository.advanceLiveArenaToNextRound(
-                                expectedRound = remote.roundNumber,
-                                houseEdgePercent = settings.houseEdgePercent,
-                                maxMultiplier = settings.maxMultiplier,
-                            )
-                            repository.fetchLiveArenaSnapshotOnce()?.let {
-                                _polledLiveArenaState.value = pickNewerArena(_polledLiveArenaState.value, it)
-                            }
-                        }
-                    }
-                    if (elapsedSec > CRASHED_DURATION_SEC + 1.5) {
-                        triggerActiveCloudPollIfNeeded(wallNowMs, 1500L)
-                    }
-                }
-            }
-        }
-    }
-
-    private fun driveDeterministicFallbackRound(settings: GameSettings) {
-        val nowMs = System.currentTimeMillis()
-        val elapsedEpochMs = (nowMs - FALLBACK_EPOCH_MS).coerceAtLeast(0L)
-        val roundNum = (elapsedEpochMs / FALLBACK_CYCLE_MS) + 1L
-        val posInCycleSec = (elapsedEpochMs % FALLBACK_CYCLE_MS) / 1000.0
-        val (crashPoint, seedHash) = deterministicFallbackOutcome(
-            roundNumber = roundNum,
-            houseEdgePercent = settings.houseEdgePercent,
-            maxMultiplier = settings.maxMultiplier,
-        )
-
-        // Compute flight duration to reach crashPoint: mult = exp(0.088 * t)
-        val flightSec = if (crashPoint <= 1.0) 0.1 else kotlin.math.ln(crashPoint) / 0.088
-        val cappedFlightSec = flightSec.coerceAtMost(FALLBACK_MAX_FLIGHT_SEC)
-
-        when {
-            posInCycleSec < WAITING_DURATION_SEC -> {
-                if (resetHandledRound != roundNum) {
-                    resetHandledRound = roundNum
-                    handleEnterWaitingPhase(roundNum, crashPoint, seedHash)
-                }
-                val remaining = (WAITING_DURATION_SEC - posInCycleSec).coerceAtLeast(0.0)
-                _arenaState.update { state ->
-                    state.copy(
-                        phase = FlightPhase.WAITING,
-                        roundNumber = roundNum,
-                        countdownSeconds = remaining,
-                        currentMultiplier = 1.00,
-                        crashPoint = crashPoint,
-                        flightElapsedSec = 0.0,
-                        currentSeedHash = seedHash,
-                    )
-                }
-            }
-
-            posInCycleSec < WAITING_DURATION_SEC + cappedFlightSec -> {
-                if (takeoffHandledRound != roundNum) {
-                    takeoffHandledRound = roundNum
-                    handleEnterFlyingPhase(roundNum, crashPoint, seedHash, settings)
-                }
-                val activeCrashPoint = if (fallbackBoostedRound == roundNum && fallbackBoostedCrash > crashPoint) {
-                    fallbackBoostedCrash
-                } else crashPoint
-                val flyElapsed = (posInCycleSec - WAITING_DURATION_SEC).coerceAtLeast(0.0)
-                val displayMult = ((exp(0.088 * flyElapsed) * 100.0).roundToLong() / 100.0)
-                    .coerceIn(1.00, activeCrashPoint)
-                _arenaState.update { state ->
-                    state.copy(
-                        phase = FlightPhase.FLYING,
-                        roundNumber = roundNum,
-                        currentMultiplier = displayMult,
-                        crashPoint = activeCrashPoint,
-                        flightElapsedSec = flyElapsed,
-                        currentSeedHash = seedHash,
-                    )
-                }
-                updateBotCashoutsForMultiplier(roundNum, seedHash, displayMult)
-                checkAutoCashouts()
-
-                val cur = _arenaState.value
-                val anyRealActive = cur.slot1.status == SlotStatus.ACTIVE_IN_FLIGHT ||
-                    cur.slot2.status == SlotStatus.ACTIVE_IN_FLIGHT
-                if (hadRealBetsInRound && !anyRealActive && fallbackBoostedRound != roundNum && activeCrashPoint < 100.0) {
-                    fallbackBoostedRound = roundNum
-                    fallbackBoostedCrash = computeDeterministicBotShowcaseCrash(roundNum, seedHash)
-                }
-            }
-
-            else -> {
-                val activeCrashPoint = if (fallbackBoostedRound == roundNum && fallbackBoostedCrash > crashPoint) {
-                    fallbackBoostedCrash
-                } else crashPoint
-                if (crashSettledRound != roundNum) {
-                    crashSettledRound = roundNum
-                    handleEnterCrashedPhase(roundNum, activeCrashPoint, seedHash)
-                }
-                _arenaState.update { state ->
-                    state.copy(
-                        phase = FlightPhase.CRASHED,
-                        roundNumber = roundNum,
-                        currentMultiplier = activeCrashPoint,
-                        crashPoint = activeCrashPoint,
-                        currentSeedHash = seedHash,
-                    )
-                }
-            }
-        }
-    }
-
-    private fun handleEnterWaitingPhase(roundNum: Long, crashPoint: Double, seedHash: String) {
-        hadRealBetsInRound = false
-        botExtensionPendingUntilMs = 0L
         _arenaState.update { state ->
             val s1 = if (state.slot1.status == SlotStatus.CASHED_OUT || state.slot1.status == SlotStatus.LOST) {
                 state.slot1.copy(status = SlotStatus.IDLE, cashedOutMultiplier = 0.0, payoutAmount = 0L, queuedForRoundNumber = 0L)
@@ -913,13 +623,14 @@ class GameViewModel(
             state.copy(
                 phase = FlightPhase.WAITING,
                 roundNumber = roundNum,
-                countdownSeconds = WAITING_DURATION_SEC,
+                countdownSeconds = AviatorRoundSchedule.WAITING_DURATION_SEC,
                 currentMultiplier = 1.00,
                 crashPoint = crashPoint,
                 flightElapsedSec = 0.0,
                 currentSeedHash = seedHash,
                 slot1 = s1,
                 slot2 = s2,
+                recentRounds = historyPills,
                 notification = null,
             )
         }
@@ -938,6 +649,7 @@ class GameViewModel(
         crashPoint: Double,
         seedHash: String,
         settings: GameSettings,
+        historyPills: List<RoundHistoryPill>,
     ) {
         _arenaState.update { state ->
             val s1 = if (state.slot1.status == SlotStatus.QUEUED_NEXT_ROUND &&
@@ -959,14 +671,15 @@ class GameViewModel(
                 currentSeedHash = seedHash,
                 slot1 = s1,
                 slot2 = s2,
+                recentRounds = historyPills,
                 notification = null,
             )
         }
 
-        recomputeRealUserPoolMetrics(roundNum, settings)
+        recomputeRealUserPoolMetrics(settings)
     }
 
-    private fun recomputeRealUserPoolMetrics(roundNum: Long, settings: GameSettings) {
+    private fun recomputeRealUserPoolMetrics(settings: GameSettings) {
         val state = _arenaState.value
         val realPlayers = state.livePlayers.filter { !it.isBot }
         val preTakeoffPool = realPlayers.sumOf { it.betAmount }
@@ -978,17 +691,20 @@ class GameViewModel(
             .map { it.id.substringAfter('_').substringBeforeLast('_') }
             .distinct()
             .size
-        hadRealBetsInRound = realPlayers.isNotEmpty() ||
-            remoteLiveBetsState.value.any { it.roundNumber == roundNum } ||
-            state.slot1.status == SlotStatus.ACTIVE_IN_FLIGHT ||
-            state.slot2.status == SlotStatus.ACTIVE_IN_FLIGHT
-        poolCapForcedCrash = false
     }
 
-    private fun handleEnterCrashedPhase(roundNum: Long, finalCrash: Double, seedHash: String) {
+    private fun handleEnterCrashedPhase(
+        roundNum: Long,
+        finalCrash: Double,
+        seedHash: String,
+        historyPills: List<RoundHistoryPill>,
+    ) {
         val snapshot = _arenaState.value
         val lostSlot1 = snapshot.slot1.status == SlotStatus.ACTIVE_IN_FLIGHT
         val lostSlot2 = snapshot.slot2.status == SlotStatus.ACTIVE_IN_FLIGHT
+        val userParticipated = lostSlot1 || lostSlot2 ||
+            snapshot.slot1.status == SlotStatus.CASHED_OUT ||
+            snapshot.slot2.status == SlotStatus.CASHED_OUT
 
         _arenaState.update { state ->
             val s1 = if (lostSlot1) state.slot1.copy(status = SlotStatus.LOST) else state.slot1
@@ -1004,10 +720,10 @@ class GameViewModel(
             } else state.notification
 
             val pill = RoundHistoryPill(roundNum, finalCrash, seedHash)
-            val nextHistory = if (state.recentRounds.any { it.roundNumber == roundNum }) {
-                state.recentRounds
+            val nextHistory = if (historyPills.any { it.roundNumber == roundNum }) {
+                historyPills
             } else {
-                (listOf(pill) + state.recentRounds).take(24)
+                (listOf(pill) + historyPills).take(24)
             }
 
             state.copy(
@@ -1022,7 +738,8 @@ class GameViewModel(
             )
         }
 
-        if (lostSlot1 || lostSlot2 || !repository.isCloudSyncEnabled) {
+        // Only record Round/Bet documents in Firestore when the real player participated
+        if (userParticipated || !repository.isCloudSyncEnabled) {
             viewModelScope.launch {
                 if (lostSlot1) {
                     repository.recordBet(
@@ -1058,10 +775,11 @@ class GameViewModel(
                         )
                     )
                 }
-                if (!repository.isCloudSyncEnabled) {
+                if (userParticipated || !repository.isCloudSyncEnabled) {
                     val realPlayers = _arenaState.value.livePlayers.filter { !it.isBot }
                     repository.recordCompletedRound(
                         GameRound(
+                            id = roundNum,
                             createdByUserId = currentUserId,
                             roundNumber = roundNum,
                             crashMultiplier = finalCrash,
@@ -1093,6 +811,27 @@ class GameViewModel(
         }
     }
 
+    private fun checkPoolCapTrigger(roundNum: Long, displayMult: Double) {
+        val cur = _arenaState.value
+        if (!hasAnyRealUncashedBets(cur)) return
+        if (currentRoundDistinctRealPlayers >= 2 && currentRoundPoolSize > 0L) {
+            val realPlayers = cur.livePlayers.filter { !it.isBot }
+            val paidRealNow = realPlayers.sumOf { it.payoutAmount }
+            val activeUserStake =
+                (if (cur.slot1.status == SlotStatus.ACTIVE_IN_FLIGHT) cur.slot1.betAmount else 0L) +
+                    (if (cur.slot2.status == SlotStatus.ACTIVE_IN_FLIGHT) cur.slot2.betAmount else 0L)
+            if (paidRealNow > 0L && (
+                    paidRealNow >= currentRoundPayoutCap ||
+                        (activeUserStake > 0L && (paidRealNow + (activeUserStake * displayMult).roundToLong()) > currentRoundPayoutCap)
+                    )
+            ) {
+                poolCapForcedCrash = true
+                forcedCrashRound = roundNum
+                forcedCrashMult = displayMult
+            }
+        }
+    }
+
     private fun hasOtherRealUncashedBets(
         roundNum: Long,
         excludedBetId: String,
@@ -1117,74 +856,6 @@ class GameViewModel(
         return remoteLiveBetsState.value.any {
             it.roundNumber == state.roundNumber && it.cashedOutAt == null
         }
-    }
-
-    private fun maybeExtendFlightForBots(remote: LiveArenaState, nowMs: Long) {
-        if (remote.targetCrashMultiplier >= 100.0) return
-        if (botExtensionAttemptedRound == remote.roundNumber) return
-        val cur = _arenaState.value
-        val realBets = remoteLiveBetsState.value.filter { it.roundNumber == remote.roundNumber }
-        val localRealActiveOrCashed = cur.slot1.status == SlotStatus.ACTIVE_IN_FLIGHT ||
-            cur.slot1.status == SlotStatus.CASHED_OUT ||
-            cur.slot2.status == SlotStatus.ACTIVE_IN_FLIGHT ||
-            cur.slot2.status == SlotStatus.CASHED_OUT
-        val hadReal = hadRealBetsInRound || realBets.isNotEmpty() || localRealActiveOrCashed
-        val anyRealUncashed = hasAnyRealUncashedBets(cur)
-        val shouldExtendForAllCashedOut = hadReal && !anyRealUncashed
-        val shouldExtendForBotShowcase = !hadReal && (remote.roundNumber % 3L == 0L)
-
-        if (shouldExtendForAllCashedOut || shouldExtendForBotShowcase) {
-            botExtensionAttemptedRound = remote.roundNumber
-            botExtensionPendingUntilMs = nowMs + 1400L
-            val boostedTarget = computeDeterministicBotShowcaseCrash(remote.roundNumber, remote.serverSeedHash)
-            viewModelScope.launch {
-                repository.extendLiveArenaForBots(remote.roundNumber, boostedTarget)
-            }
-        }
-    }
-
-    private fun computeCrashTriggerIfReached(
-        displayMult: Double,
-        targetCrash: Double,
-        nowMs: Long,
-    ): Double? {
-        if (targetCrash < 100.0 && nowMs < botExtensionPendingUntilMs) {
-            return null
-        }
-        if (displayMult >= targetCrash) return targetCrash
-
-        val cur = _arenaState.value
-        val anyRealActive = hasAnyRealUncashedBets(cur)
-        if (!anyRealActive) {
-            poolCapForcedCrash = false
-            return null
-        }
-        if (poolCapForcedCrash) return displayMult
-
-        if (currentRoundDistinctRealPlayers >= 2 && currentRoundPoolSize > 0L) {
-            val realPlayers = cur.livePlayers.filter { !it.isBot }
-            val paidRealNow = realPlayers.sumOf { it.payoutAmount }
-            val activeUserStake =
-                (if (cur.slot1.status == SlotStatus.ACTIVE_IN_FLIGHT) cur.slot1.betAmount else 0L) +
-                    (if (cur.slot2.status == SlotStatus.ACTIVE_IN_FLIGHT) cur.slot2.betAmount else 0L)
-            if (paidRealNow > 0L && (
-                    paidRealNow >= currentRoundPayoutCap ||
-                        (activeUserStake > 0L && (paidRealNow + (activeUserStake * displayMult).roundToLong()) > currentRoundPayoutCap)
-                    )
-            ) {
-                return displayMult
-            }
-        }
-        return null
-    }
-
-    private fun canAttemptTransition(key: String, nowMs: Long): Boolean {
-        if (lastTransitionKey == key && (nowMs - lastTransitionAttemptAtMs) < 1500L) {
-            return false
-        }
-        lastTransitionKey = key
-        lastTransitionAttemptAtMs = nowMs
-        return true
     }
 
     private fun getOrBuildBotPlayers(roundNumber: Long, seedHash: String): List<LivePlayerEntry> {
@@ -1268,7 +939,7 @@ class GameViewModel(
             state.copy(livePlayers = merged)
         }
         if (_arenaState.value.phase == FlightPhase.FLYING) {
-            recomputeRealUserPoolMetrics(_arenaState.value.roundNumber, settingsState.value)
+            recomputeRealUserPoolMetrics(settingsState.value)
         }
     }
 
@@ -1284,13 +955,6 @@ class GameViewModel(
         }
 
         fun nextInt(bound: Int): Int = ((nextDouble() * bound).toInt()).coerceIn(0, bound - 1)
-    }
-
-    private fun computeDeterministicBotShowcaseCrash(roundNumber: Long, seedHash: String): Double {
-        val hex = sha256Hex("BOT_SHOWCASE:$roundNumber:$seedHash").take(8)
-        val bits = (hex.toLongOrNull(16) ?: 5000L)
-        val frac = (bits % 14096L) / 100.0
-        return ((105.0 + frac) * 100.0).roundToLong() / 100.0
     }
 
     private fun generateDeterministicBotPlayers(roundNumber: Long, seedHash: String): List<LivePlayerEntry> {
@@ -1340,26 +1004,6 @@ class GameViewModel(
         }
     }
 
-    private fun deterministicFallbackOutcome(
-        roundNumber: Long,
-        houseEdgePercent: Double,
-        maxMultiplier: Double,
-    ): Pair<Double, String> {
-        val hashHex = sha256Hex("GLOBAL_AVIATOR_ROUND_SEED:$roundNumber")
-        val shortHash = hashHex.take(16)
-        val rawBits = hashHex.take(8).toLongOrNull(16) ?: 500000L
-        val u = ((abs(rawBits) % 9998L) + 1L) / 10000.0
-        val edgeFraction = houseEdgePercent.coerceIn(1.0, 50.0) / 100.0
-        val edgeFactor = (1.0 - edgeFraction).coerceIn(0.50, 0.99)
-        val raw = if (u < edgeFraction) {
-            1.00
-        } else {
-            (edgeFactor / (1.0 - u)).coerceIn(1.01, maxMultiplier)
-        }
-        val rounded = (round(raw * 100.0) / 100.0).coerceIn(1.00, maxMultiplier)
-        return rounded to shortHash
-    }
-
     private fun postMessage(message: String) {
         _arenaState.update {
             it.copy(
@@ -1372,10 +1016,5 @@ class GameViewModel(
     private companion object {
         const val TAG = "GameVM"
         const val BOT_PLAYER_COUNT = 200
-        const val WAITING_DURATION_SEC = 4.8
-        const val CRASHED_DURATION_SEC = 3.0
-        const val FALLBACK_EPOCH_MS = 1_735_689_600_000L // 2025-01-01T00:00:00Z
-        const val FALLBACK_CYCLE_MS = 22_000L
-        const val FALLBACK_MAX_FLIGHT_SEC = 14.2
     }
 }

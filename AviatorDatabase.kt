@@ -85,6 +85,7 @@ interface AviatorDao {
         targetUserId: String,
         delta: Long,
         note: String,
+        txId: Long = 0L,
     ): Boolean {
         val user = getUserById(targetUserId) ?: return false
         val newBalance = (user.virtualBalance + delta).coerceIn(0L, 1_000_000_000L)
@@ -99,6 +100,7 @@ interface AviatorDao {
         val txType = if (delta >= 0) WalletTxType.ADMIN_CREDIT else WalletTxType.ADMIN_DEBIT
         insertTransaction(
             WalletTransaction(
+                id = txId,
                 userId = user.userId,
                 userName = user.displayName,
                 type = txType.name,
